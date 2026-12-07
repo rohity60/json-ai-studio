@@ -18,6 +18,7 @@ from typing import Any
 
 from .format_hints import format_notes_block
 from .preview import ELLIPSIS
+from .stated_limits import violations_block
 from .settings import get_settings
 
 # The verbatim-inline threshold now lives in Settings
@@ -595,6 +596,9 @@ def build_system_prompt(
     notes = format_notes_block(working_json)
     if notes:
         context = f"{context}\n\n{notes.rstrip()}"
+    limits = violations_block(working_json)
+    if limits:
+        context = f"{context}\n\n{limits}"
     return _TEMPLATE.replace("__CONTEXT__", context).replace(
         "__HISTORY__", _HISTORY_RULES if has_history else ""
     )

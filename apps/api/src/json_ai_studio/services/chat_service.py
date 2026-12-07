@@ -26,6 +26,7 @@ from ..diff_utils import (
     _split_path,
     parse_llm_response,
 )
+from .. import stated_limits
 from ..settings import get_settings
 from ..gateway import SERVICE_BUSY_MESSAGE, GatewayService
 from . import chat_history_service, intent as intent_rules, progress
@@ -371,6 +372,17 @@ async def _stream_llm(
         elif applied:
             notes.append(f"Applied {len(applied)} change(s).")
         notes.extend(bulk_notes)
+        if applied:
+            # Server check (prod 2026-12 / live 2026-12-07): an answer that
+            # breaks a rule the document states about itself ("Offer the
+            # player 3 choices") gets a warning, whatever its explanation says.
+            new_breaks = stated_limits.introduced(working_json, merged)
+            if new_breaks:
+                logger.info("stated limits broken by answer: %s", new_breaks)
+                notes.append(
+                    "Warning: this change breaks a rule stated in the document "
+                    "itself — " + "; ".join(new_breaks) + "."
+                )
         guarded = [d for d, reason in failed if reason == TRUNCATION_REASON]
         other = [(d, reason) for d, reason in failed if reason != TRUNCATION_REASON]
         for d in guarded:

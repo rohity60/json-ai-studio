@@ -863,3 +863,41 @@ class TestAnswerFraming:
         assert "H7. ANSWERS" in build_system_prompt(
             {"a": 1}, has_history=True, mode="inline"
         )
+
+
+def test_answer_breaking_a_stated_limit_gets_a_warning(client, llm):
+    """Live 2026-12-07: asked to fix an over-long choice, nemotron split it
+    into extra choices, breaking the doc's own 'Offer the player 3 choices'."""
+    sid = client.post("/api/sessions", json={"name": "t"}).json()["id"]
+    doc = {
+        "metadataSet": {
+            "n1": {
+                "directions": "Offer the player 3 choices.",
+                "initialChoices": ["a", "b", "c"],
+            }
+        }
+    }
+    client.post(
+        "/api/json/upload",
+        files={"json_body": (None, json.dumps(doc)), "session_id": (None, sid)},
+    )
+    llm.replies = [
+        {
+            "diffs": [
+                {
+                    "path": "/metadataSet/n1/initialChoices/-",
+                    "operation": "add",
+                    "old_value": None,
+                    "new_value": "d",
+                }
+            ],
+            "explanation": "Added choice d.",
+        }
+    ]
+    done = complete_of(chat(client, sid, "add choice d"))
+    assert "Added choice d." in done["explanation"]
+    assert (
+        "Warning: this change breaks a rule stated in the document"
+        in done["explanation"]
+    )
+    assert "Offer the player 3 choices" in done["explanation"]
