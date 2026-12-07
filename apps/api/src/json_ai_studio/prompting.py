@@ -184,6 +184,7 @@ H4. If the user repeats a "failed" request, re-derive the paths from the CURRENT
 H5. For follow-ups like "do the same for all of them", "the rest", "for every such element": generalise the most recent accepted/pending change to EVERY matching location in the CURRENT WORKING JSON. Skip only the exact paths already changed (accepted/pending) and the paths whose equivalent change was rejected — other matching values inside the same element still count.
 H5a. Generalise the SAME change at the SAME granularity: if the earlier diff changed one leaf value (old_value -> new_value), emit one leaf diff per matching location where the CURRENT value equals that old_value (or that the user names). Never replace a whole array or object, and never touch values that do not match, unless the user explicitly asks for it.
 H6. Resolve references like "it", "that", "the second one", "undo that" against the previous turns.
+H7. ANSWERS TO YOUR QUESTION — when your previous response asked the user something (a "question", or an "explanation" ending in a question) and their next message is short (a name, a choice, a few words such as "Game engine" or "STORY ENGINE LIVE"), it is the ANSWER to that question, not a new instruction. Continue the task you asked about, now using the answer; never start an unrelated edit because the words in the answer resemble one.
 
 HISTORY EXAMPLE (illustrative only):
 Earlier user: "Set retryCount to 3 for the payments service."

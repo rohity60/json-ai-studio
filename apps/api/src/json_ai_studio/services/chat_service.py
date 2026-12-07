@@ -162,9 +162,19 @@ async def _stream_llm(
             logger.info("chat focus session=%s path=%s", session_id, focus_path)
         logger.debug("chat history session=%s messages=%s", session_id, history)
 
+        # A short reply to the model's own question is sent framed as the
+        # answer (rule H7); history stores the user's raw text.
+        model_message = chat_history_service.frame_reply(list(history or []), message)
+        if model_message != message:
+            logger.info("chat reply framed as answer session=%s", session_id)
+
         def planner(deployment: Any, litellm_model: str):
             plan = plan_turn(
-                model_json, message, list(history or []), deployment, litellm_model
+                model_json,
+                model_message,
+                list(history or []),
+                deployment,
+                litellm_model,
             )
             messages = getattr(plan, "messages", None)
             if messages:

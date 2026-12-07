@@ -69,11 +69,15 @@ class FakeLLM:
         if _kw.get("planner"):  # ADR-0025: prompt comes from the turn planner
             msgs = _kw["planner"](SimpleNamespace(name="fake"), "fake/m").messages
             system_prompt, history = msgs[0]["content"], msgs[1:-1]
+            sent = msgs[-1]["content"]
+        else:
+            sent = message
         self.calls.append(
             {
                 "system": system_prompt,
                 "history": list(history or []),
                 "message": message,
+                "sent": sent,  # user message as the model saw it
             }
         )
         reply = self.replies.pop(0)
@@ -304,6 +308,64 @@ class TestHistoryReplay:
         ]
         # old_value carries the change's condition ("100 -> 10")
         assert [d["old_value"] for d in replay["diffs"]] == [25, 100]
+
+    def test_short_replies_answer_the_models_question(self, client, llm):
+        """Prod 2026-12 (story canvas): the model asked which tool the import
+        failed in; "Game engine or visual novel tool" and then "STORY ENGINE
+        LIVE" were treated as new instructions (the second one got 7 new
+        story choices). Short replies must reach the model as answers."""
+        sid = client.post("/api/sessions", json={"name": "t"}).json()["id"]
+        doc = {"exportVersion": 2, "canvas": {"title": "Night"}, "nodes": []}
+        client.post(
+            "/api/json/upload",
+            files={"json_body": (None, json.dumps(doc)), "session_id": (None, sid)},
+        )
+        llm.replies = [
+            {
+                "diffs": [],
+                "explanation": "I cannot diagnose external tools. Which tool "
+                "are you importing this file into?",
+            },
+            {
+                "diffs": [],
+                "question": {
+                    "text": "What is the name of that tool?",
+                    "options": ["Ren'Py", "Twine"],
+                },
+                "explanation": "I need the tool's name to check its format.",
+            },
+            {"diffs": [], "explanation": "Checked the export."},
+            {"diffs": [], "explanation": "ok"},
+        ]
+        chat(client, sid, "i dont understanmd why i cant import this files")
+        chat(client, sid, "Game engine or visual novel tool")
+        chat(client, sid, "STORY ENGINE LIVE")
+
+        second, third = llm.calls[1], llm.calls[2]
+        assert "H7. ANSWERS TO YOUR QUESTION" in second["system"]
+        assert second["sent"].startswith("Game engine or visual novel tool")
+        assert "Which tool are you importing this file into?" in second["sent"]
+        assert "continue THAT task" in second["sent"]
+        assert third["sent"].startswith("STORY ENGINE LIVE")
+        assert "What is the name of that tool?" in third["sent"]
+        assert "Ren'Py / Twine" in third["sent"]
+        # Replay frames the earlier answer the same way; stored text is raw.
+        assert "Which tool are you importing" in third["history"][2]["content"]
+        stored = [t["content"] for t in get_history(client, sid) if t["role"] == "user"]
+        assert stored[1:] == ["Game engine or visual novel tool", "STORY ENGINE LIVE"]
+
+        # A long new instruction after a question is not framed.
+        long_msg = "Please add a new node called Epilogue with three choices " * 2
+        chat(client, sid, long_msg)
+        assert llm.calls[3]["sent"] == long_msg
+
+    def test_short_message_without_question_is_not_framed(self):
+        hist = [
+            {"role": "user", "content": "set x"},
+            {"role": "assistant", "content": json.dumps({"explanation": "Done."})},
+        ]
+        assert history.frame_reply(hist, "undo that") == "undo that"
+        assert history.asked_question("not json") is None
 
     def test_status_change_after_turn_reflected_next_call(
         self, client, session_id, llm
