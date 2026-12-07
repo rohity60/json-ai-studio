@@ -59,3 +59,14 @@ def test_filter_installed_on_access_logger():
         isinstance(x, UnknownPath404Filter)
         for x in logging.getLogger("uvicorn.access").filters
     )
+
+
+def test_unknown_path_with_query_and_post_demoted():
+    logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+    rec = _record("/wp-login.php?redirect=/admin", 404)
+    assert _filter().filter(rec) is False
+
+
+def test_non_tuple_args_pass_through():
+    rec = logging.LogRecord("uvicorn.access", logging.INFO, "f", 1, "plain", None, None)
+    assert _filter().filter(rec) is True

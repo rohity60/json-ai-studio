@@ -773,3 +773,93 @@ class TestUnexpectedErrorDialogue:
         assert payload["explanation"] == SERVICE_BUSY_MESSAGE
         assert "boom" not in payload["explanation"]
         assert "RuntimeError" not in payload["explanation"]
+
+
+# ---------------------------------------------------------------------------
+# Short answers to the model's own question (prod 2026-12, rule H7)
+# ---------------------------------------------------------------------------
+
+
+def _assistant(payload: dict[str, Any]) -> dict[str, str]:
+    return {"role": "assistant", "content": json.dumps(payload)}
+
+
+class TestAnswerFraming:
+    def test_question_field_with_options_is_quoted(self):
+        hist = [
+            {"role": "user", "content": "fix the import"},
+            _assistant(
+                {
+                    "diffs": [],
+                    "question": {"text": "Which tool?", "options": ["Twine", "Ink"]},
+                    "explanation": "Need the tool.",
+                }
+            ),
+        ]
+        framed = history.frame_reply(hist, "Twine")
+        assert framed.startswith("Twine\n\n")
+        assert '"Which tool? (options: Twine / Ink)"' in framed
+
+    def test_last_question_sentence_of_explanation_is_used(self):
+        content = json.dumps(
+            {"explanation": "Checked limits. Is it Twine? Or which engine is it?"}
+        )
+        assert history.asked_question(content) == "Or which engine is it?"
+
+    def test_question_mark_inside_sentence_is_not_a_question(self):
+        content = json.dumps({"explanation": "Set url to /a?b=1 as asked."})
+        assert history.asked_question(content) is None
+
+    def test_question_text_is_capped(self):
+        content = json.dumps({"question": {"text": "x" * 1000 + "?"}})
+        assert len(history.asked_question(content)) == 300
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            "please rename every node title to title case and add a summary",
+            "x" * 81,
+            "   ",
+        ],
+    )
+    def test_long_or_empty_replies_are_not_framed(self, reply):
+        hist = [_assistant({"explanation": "Which tool?"})]
+        assert history.frame_reply(hist, reply) == reply
+
+    def test_needs_assistant_turn_last(self):
+        hist = [{"role": "user", "content": "Which tool?"}]
+        assert history.frame_reply(hist, "Twine") == "Twine"
+        assert history.frame_reply([], "Twine") == "Twine"
+
+    def test_non_dict_or_bad_json_payloads(self):
+        assert history.asked_question(json.dumps(["Which?"])) is None
+        assert history.asked_question(json.dumps({"question": "Which?"})) is None
+        assert history.asked_question(None) is None  # type: ignore[arg-type]
+
+    def test_replay_frames_only_replies_that_follow_a_question(self):
+        session: dict[str, Any] = {"id": "s", "conversation_history": []}
+        history.append_turns(
+            session,
+            history.make_turn("user", "set x"),
+            history.make_turn("assistant", "Set x. Which tool imports it?"),
+            history.make_turn("user", "Twine"),
+            history.make_turn("assistant", "Checked."),
+            history.make_turn("user", "ok"),
+            history.make_turn("assistant", "Done."),
+        )
+        users = [
+            m["content"]
+            for m in history.build_history_messages(session)
+            if m["role"] == "user"
+        ]
+        assert users[0] == "set x"
+        assert users[1].startswith("Twine\n\n") and "Which tool imports it?" in users[1]
+        assert users[2] == "ok"  # previous turn asked nothing
+
+    def test_h7_only_with_history(self):
+        from src.json_ai_studio.prompting import build_system_prompt
+
+        assert "H7. ANSWERS" not in build_system_prompt({"a": 1}, mode="inline")
+        assert "H7. ANSWERS" in build_system_prompt(
+            {"a": 1}, has_history=True, mode="inline"
+        )

@@ -87,3 +87,18 @@ def test_over_1mb_accepted_and_over_limit_is_413(client, monkeypatch):
         get_settings.cache_clear()
     assert resp.status_code == 413
     assert "too large" in resp.json()["detail"]
+
+
+def test_non_utf8_body_is_400_with_byte_offset(client):
+    resp = client.post(
+        "/api/json/upload",
+        content=b'{"a": "\xff"}',
+        headers={"content-type": "application/json"},
+    )
+    assert resp.status_code == 400
+    assert "not UTF-8" in resp.json()["detail"] and "byte 7" in resp.json()["detail"]
+
+
+def test_empty_multipart_body_field_uses_empty_object(client):
+    resp = client.post("/api/json/upload", files={"session_id": (None, "")})
+    assert resp.status_code in (200, 400)  # never 500

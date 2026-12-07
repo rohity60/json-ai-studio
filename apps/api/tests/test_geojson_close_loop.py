@@ -85,3 +85,22 @@ def test_geojson_format_note_says_add_once_never_move():
     block = format_notes_block(DOC)
     assert "Never use a move" in block and "— once" in block
     assert match_formats({"type": "Feature", "geometry": {}}) == []
+
+
+def test_double_append_with_different_values_kept():
+    _, ring = run([_add(P + "/4", [9, 9]), _add(P + "/-", [0, 0])])
+    assert sorted(ring[4:]) == [[0, 0], [9, 9]]
+
+
+def test_numbered_insert_inside_list_not_treated_as_append():
+    # index 3 < length 4: an insert, not an append — kept with the '-' add
+    _, ring = run([_add(P + "/3", [0, 0]), _add(P + "/-", [0, 0])])
+    assert len(ring) == 6
+
+
+def test_double_append_on_plain_list():
+    from src.json_ai_studio.diff_utils import normalise_diffs
+
+    doc = {"tags": ["a", "b"]}
+    out = normalise_diffs([_add("/tags/2", "c"), _add("/tags/-", "c")], doc)
+    assert [d["path"] for d in out] == ["/tags/-"]

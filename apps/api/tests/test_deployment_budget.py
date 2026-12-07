@@ -831,3 +831,18 @@ def test_retry_schedule_policy_parsing():
     assert [transient_wait(default, n) for n in (1, 2)] == [3, 6]
     with pytest.raises(ValueError):
         DeploymentPolicy.from_config({"transient_retry_schedule_s": 5})
+
+
+def test_inline_ceiling_keeps_history_and_goes_skeleton(monkeypatch):
+    """Ceiling blocks inline WITH history: keep the conversation (skeleton +
+    tools), never inline with history dropped."""
+    monkeypatch.setenv("LLM_INLINE_MAX_PROMPT_TOKENS", "16000")
+    get_settings.cache_clear()
+    history = [
+        {"role": "user", "content": "x" * 8_000},
+        {"role": "assistant", "content": "y" * 8_000},
+    ]
+    dep = _deployment(tpm=1_000_000)
+    plan = plan_turn(RECORDS, "Twine", history, dep, "fake/m")
+    assert plan.mode == "skeleton"
+    assert len(plan.messages) == 4  # system + history pair + user

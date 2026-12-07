@@ -75,3 +75,14 @@ def test_rule_15_explanation_names_undone_parts():
     prompt = build_system_prompt({"a": 1}, mode="inline")
     assert "15. HONEST EXPLANATION" in prompt
     assert "which part you did NOT do" in prompt
+
+
+def test_rules_14_15_and_story_notes_in_skeleton_prompt():
+    prompt = build_system_prompt(STORY_CANVAS, mode="skeleton")
+    assert "IT WON'T IMPORT" in prompt and "15. HONEST EXPLANATION" in prompt
+    assert "FORMAT NOTES — Story canvas export" in prompt
+
+
+def test_story_notes_need_the_whole_signature():
+    graph = {"nodes": [], "connections": [], "canvas": {}}
+    assert "story-canvas-export" not in str(match_formats(graph))

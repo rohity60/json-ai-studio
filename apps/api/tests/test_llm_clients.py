@@ -119,3 +119,20 @@ def test_close_retired_respects_grace():
     assert asyncio.run(llm_clients.close_retired(now=1000.0, grace_s=600)) == 1
     assert len(closed) == 1 and len(llm_clients._retired) == 1
     llm_clients._retired.clear()
+
+
+def test_replaced_cache_entry_is_retired(fresh_cache):
+    llm_clients.configure()
+    llm_clients.configure()  # idempotent
+
+    class Client:
+        async def aclose(self):
+            pass
+
+    old, new = Client(), Client()
+    cache = litellm.in_memory_llm_clients_cache
+    cache.set_cache("k", old, ttl=3600)
+    cache.set_cache("k", new, ttl=3600)
+    assert [v for _, v in llm_clients._retired] == [old]
+    cache.set_cache("k", new, ttl=3600)  # same object: nothing retired
+    assert len(llm_clients._retired) == 1

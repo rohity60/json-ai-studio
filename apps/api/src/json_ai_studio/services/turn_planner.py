@@ -181,6 +181,11 @@ def plan_turn(
             raw, cost = estimate(msgs)
             if cost <= inline_limit:
                 return _log(TurnPlan("inline", msgs, None, 0, raw), limit, cost)
+            if hist and cost <= limit:
+                # Only the ceiling blocks: keep the conversation and go
+                # skeleton + tools rather than inline without history (a
+                # short answer to the model's question needs that history).
+                break
         if inline_limit < limit:
             logger.info(
                 "turn plan inline over ceiling est_tokens=%d ceiling=%d -> skeleton",
