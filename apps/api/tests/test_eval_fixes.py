@@ -34,3 +34,38 @@ def test_tool_markup_detection():
 def test_rule_11_requires_warning_for_explicit_invalid_value():
     prompt = build_system_prompt({"a": 1}, mode="inline")
     assert '"explanation" MUST warn' in prompt
+
+
+STORY_CANVAS = {
+    "exportVersion": 3,
+    "exportedAt": "2026-12-03T10:00:00Z",
+    "sourceContentOid": "c1",
+    "sourceCanvasOid": "k1",
+    "bucketRegion": "eu",
+    "canvas": {"title": "Night shift"},
+    "storyChat": {},
+    "nodes": [{"id": "n1"}],
+    "connections": [],
+    "annotations": [],
+    "metadataSet": {
+        "n1": {
+            "initialChoices": ["Go"],
+            "directions": "Keep choices under 80 characters.",
+        }
+    },
+}
+
+
+def test_story_canvas_note_matches_prod_export_keys():
+    assert [f["id"] for f in match_formats(STORY_CANVAS)] == ["story-canvas-export"]
+    block = format_notes_block(STORY_CANVAS)
+    assert "never change it" in block and "document's own text" in block
+    partial = {k: v for k, v in STORY_CANVAS.items() if k != "metadataSet"}
+    assert match_formats(partial) == []
+
+
+def test_rule_14_import_failures_are_diagnosed_not_refused():
+    prompt = build_system_prompt(STORY_CANVAS, mode="inline")
+    assert "IT WON'T IMPORT" in prompt
+    assert "never say you cannot diagnose external tools" in prompt
+    assert "FORMAT NOTES — Story canvas export" in prompt
