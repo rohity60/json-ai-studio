@@ -369,6 +369,9 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         // popup shown
         } else if (err.message?.includes('401') || err.message?.includes('API key')) {
         toast.error('Auth required. Refresh page to get a new key.');
+        } else if (typeof err?.detail === 'string') {
+        // Server's reason (invalid JSON with line/column, too large).
+        toast.error(err.detail);
         } else {
         toast.error(String(err));
         }
