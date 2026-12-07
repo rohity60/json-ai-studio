@@ -18,6 +18,7 @@ import re
 from typing import Any, Iterator
 
 _MAX_LINES = 20
+_MAYBE_LIMIT = re.compile(r"\d\s*[A-Za-z]")
 _SENTENCE = re.compile(r"[^.!?\n]+")
 _CHARS = re.compile(
     r"\b(under|less than|fewer than|at most|max(?:imum)?(?: of)?|up to|"
@@ -92,8 +93,8 @@ def _keys_for(sentence: str, obj: dict[str, Any], skip: str) -> list[str]:
 
 def _check_object(obj: dict[str, Any], path: str, out: list[str]) -> None:
     for key, text in obj.items():
-        if not isinstance(text, str):
-            continue
+        if not isinstance(text, str) or not _MAYBE_LIMIT.search(text):
+            continue  # fast path: no "<number> <word>" → no limit stated
         for sentence in _SENTENCE.findall(text):
             for m in _CHARS.finditer(sentence):
                 limit = int(m.group(2))
