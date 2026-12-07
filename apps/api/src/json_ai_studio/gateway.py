@@ -31,6 +31,7 @@ from typing import Any, AsyncGenerator, Callable
 import litellm
 from fastapi import HTTPException
 
+from . import llm_clients
 from .auth import Principal, mask_secret
 from .deployment import DeploymentRegistry
 from .providers import DeploymentProvider
@@ -44,6 +45,9 @@ from .services.turn_planner import TooLarge, TurnPlan, tool_result_room_chars
 from .settings import get_settings
 
 logger = logging.getLogger("json_ai_studio.gateway")
+
+# Evicted LiteLLM clients are closed, not leaked (prod: Unclosed client session).
+llm_clients.configure()
 
 # No "Give Feedback / Get Help" banner on stdout for every provider error;
 # the error itself is logged below.
@@ -534,6 +538,7 @@ class GatewayService:
         (None = deployment default); backends that don't support_thinking
         ignore it.
         """
+        await llm_clients.close_retired()
         resolved_model = GatewayService._resolve_model(model, profile)
         deployment: DeploymentProvider | None = None
         # Quota errors surface as clean SSE events the client can turn into
@@ -1276,6 +1281,7 @@ class GatewayService:
         Non-streaming path: quota errors propagate as HTTPException 402/429
         with a structured detail dict (login_available, retry_after).
         """
+        await llm_clients.close_retired()
         from .prompting import EXPLAIN_TEMPLATE
 
         await credit_service.check(principal)

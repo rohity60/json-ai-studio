@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import llm_clients
 from .controllers import routers
 from .db.database import dispose_engine, init_engine
 from .logging_config import configure as _configure_logging
@@ -48,6 +49,7 @@ async def lifespan(app: FastAPI):
     yield
     logger.debug("disposing database engine")
     await dispose_engine()
+    await llm_clients.aclose()
     logger.info("JSON AI Studio API shutdown complete")
 
 
