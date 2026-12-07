@@ -121,7 +121,12 @@ export default function Home() {
     if (tab === 'upload') setActiveTab('upload');
     if (sampleId) {
       const sample = getSample(sampleId);
-      if (sample && Object.keys(state.workingJson || {}).length === 0) {
+      // Crawlers that run JS (Googlebot, Lighthouse, headless) followed the
+      // landing CTA and uploaded the sample on every render (prod 2026-12:
+      // package.json uploads with no chat). Humans only.
+      const bot = navigator.webdriver
+        || /bot|crawl|spider|slurp|lighthouse|headless/i.test(navigator.userAgent);
+      if (sample && !bot && Object.keys(state.workingJson || {}).length === 0) {
         handleLoadSample(sample);
       }
     }

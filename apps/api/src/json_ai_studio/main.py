@@ -24,6 +24,7 @@ from . import llm_clients
 from .controllers import routers
 from .db.database import dispose_engine, init_engine
 from .logging_config import configure as _configure_logging
+from .logging_config import set_known_routes
 from .settings import get_settings
 
 
@@ -70,3 +71,6 @@ _configure_logging()
 
 for router in routers:
     app.include_router(router)
+
+# Scanner 404s on paths no route serves go to DEBUG (logging_config).
+set_known_routes(app.routes)
