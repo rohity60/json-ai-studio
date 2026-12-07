@@ -69,3 +69,9 @@ def test_rule_14_import_failures_are_diagnosed_not_refused():
     assert "IT WON'T IMPORT" in prompt
     assert "never say you cannot diagnose external tools" in prompt
     assert "FORMAT NOTES — Story canvas export" in prompt
+
+
+def test_rule_15_explanation_names_undone_parts():
+    prompt = build_system_prompt({"a": 1}, mode="inline")
+    assert "15. HONEST EXPLANATION" in prompt
+    assert "which part you did NOT do" in prompt
