@@ -51,6 +51,25 @@ BUILTIN_FORMATS: tuple[dict[str, Any], ...] = (
         ],
     },
     {
+        # Prod 2026-12: "close the loop" on a GeoJSON polygon logged diffs=2
+        # while the explanation described one appended coordinate. A "move"
+        # of the first position to the end rotates the ring (add + delete)
+        # instead of closing it.
+        # Template notes (geojson-feature-collection) say rings are closed;
+        # these add HOW to close one with a diff.
+        "id": "geojson-ring-edits",
+        "title": "GeoJSON ring edits",
+        "signature": ["/type", "/features/*/geometry"],
+        "notes": [
+            "A Polygon ring needs at least 4 positions, the last equal to the "
+            "first.",
+            "To close a ring, ADD one copy of its first position at the end "
+            '(path ".../coordinates/<ring>/-", new_value = the first position '
+            "copied exactly) — once. Never use a move for this: it removes "
+            "the first position and leaves the ring open.",
+        ],
+    },
+    {
         # Prod 2026-12-01..07: a user's story-canvas export would not import
         # after accepted edits; the model refused ("cannot diagnose external
         # tools") twice. The doc's own text states its limits (e.g. choice
