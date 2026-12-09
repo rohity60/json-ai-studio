@@ -49,6 +49,22 @@ TurnErrorCode = Literal[
 ]
 
 
+class TurnUsage(BaseModel):
+    """What one assistant turn's model call(s) cost (spec: TurnUsage).
+
+    shadow_* = cost at the deployment's shadow price when the provider bills
+    the model at $0 (free tier); 0 for paid models. 1 credit = $0.001.
+    """
+
+    model: str | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: float = 0.0
+    credits_used: float = 0.0
+    shadow_cost_usd: float = 0.0
+    shadow_credits: float = 0.0
+
+
 class ChatTurn(BaseModel):
     """Single chat message with role and optional attached diffs.
 
@@ -76,6 +92,8 @@ class ChatTurn(BaseModel):
     status: TurnStatus = "complete"
     error_code: TurnErrorCode | None = None
     read_paths: list[str] | None = None
+    # Assistant turns that called the model: tokens + cost (real and shadow).
+    usage: TurnUsage | None = None
     created_at: datetime | None = None
 
 

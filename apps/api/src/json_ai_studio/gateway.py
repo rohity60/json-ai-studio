@@ -369,6 +369,37 @@ class GatewayService:
         return round(cost_usd / 0.001, 3)
 
     @classmethod
+    def _charge(
+        cls,
+        cost_usd: float,
+        prompt_tokens: int,
+        completion_tokens: int,
+        model: str,
+        deployment: DeploymentProvider | None,
+    ) -> dict[str, float]:
+        """Credits to deduct for one call, plus its shadow cost.
+
+        Free models (real price $0) with a deployment `shadow_pricing` get a
+        shadow cost: always reported, and charged against quotas only when
+        `shadow_credits_enforce` is on. Paid models: shadow is 0.
+        """
+        shadow_cost = getattr(deployment, "shadow_cost", None)
+        shadow_cost_usd = (
+            shadow_cost(model, prompt_tokens, completion_tokens)
+            if shadow_cost is not None and not cost_usd
+            else 0.0
+        )
+        shadow_credits = cls._calculate_credits(shadow_cost_usd)
+        credits_used = cls._calculate_credits(cost_usd)
+        if shadow_credits and get_settings().shadow_credits_enforce:
+            credits_used = shadow_credits
+        return {
+            "credits_used": credits_used,
+            "shadow_cost_usd": shadow_cost_usd,
+            "shadow_credits": shadow_credits,
+        }
+
+    @classmethod
     def _log_usage(
         cls, session_id: str, quota_key: str, record: dict[str, Any]
     ) -> None:
@@ -397,8 +428,11 @@ class GatewayService:
         provider: str,
         prompt_tokens: int,
         completion_tokens: int,
+        shadow_cost_usd: float = 0.0,
+        shadow_credits: float = 0.0,
     ) -> str:
-        """Build SSE event:usage string."""
+        """Build SSE event:usage string. shadow_* = what a free-model call
+        would have cost at the deployment's shadow price (0 when paid)."""
         return (
             "event: usage\n"
             + "data: "
@@ -406,6 +440,8 @@ class GatewayService:
                 {
                     "cost_usd": cost_usd,
                     "credits_used": credits_used,
+                    "shadow_cost_usd": shadow_cost_usd,
+                    "shadow_credits": shadow_credits,
                     "model": model,
                     "provider": provider,
                     "tokens": {
@@ -851,15 +887,21 @@ class GatewayService:
                 if holder.get("res") is not None:
                     budget.settle(holder.pop("res"), prompt_tokens)
 
-            credits_used = GatewayService._calculate_credits(cost_usd)
+            charge = GatewayService._charge(
+                cost_usd, prompt_tokens, completion_tokens, resolved_model, deployment
+            )
+            credits_used = charge["credits_used"]
             latency_ms = int((time.monotonic() - start_time) * 1000)
 
             logger.info(
-                "invoke session=%s cost_usd=%.6f credits=%.3f latency_ms=%d "
+                "invoke session=%s cost_usd=%.6f credits=%.3f "
+                "shadow_cost_usd=%.6f shadow_credits=%.3f latency_ms=%d "
                 "prompt_tokens=%d completion_tokens=%d",
                 session_id,
                 cost_usd,
                 credits_used,
+                charge["shadow_cost_usd"],
+                charge["shadow_credits"],
                 latency_ms,
                 prompt_tokens,
                 completion_tokens,
@@ -873,6 +915,8 @@ class GatewayService:
                 deployment.name,
                 prompt_tokens,
                 completion_tokens,
+                charge["shadow_cost_usd"],
+                charge["shadow_credits"],
             )
 
             # Deduct credits and log
@@ -892,6 +936,8 @@ class GatewayService:
                     "total_tokens": prompt_tokens + completion_tokens,
                     "cost_usd": cost_usd,
                     "credits_used": credits_used,
+                    "shadow_cost_usd": charge["shadow_cost_usd"],
+                    "shadow_credits": charge["shadow_credits"],
                     "latency_ms": latency_ms,
                     "feature": "modify-json",
                     "status": "success",
@@ -1363,7 +1409,19 @@ class GatewayService:
         cost_usd = cls._calculate_cost(
             prompt_tokens, completion_tokens, resolved_model, deployment
         )
-        credits_used = cls._calculate_credits(cost_usd)
+        charge = cls._charge(
+            cost_usd, prompt_tokens, completion_tokens, resolved_model, deployment
+        )
+        credits_used = charge["credits_used"]
+        logger.info(
+            "explain usage session=%s cost_usd=%.6f credits=%.3f "
+            "shadow_cost_usd=%.6f shadow_credits=%.3f",
+            session_id,
+            cost_usd,
+            credits_used,
+            charge["shadow_cost_usd"],
+            charge["shadow_credits"],
+        )
         total_tokens = prompt_tokens + completion_tokens
         await credit_service.deduct(principal, credits_used, total_tokens)
         cls._log_usage(
@@ -1380,6 +1438,8 @@ class GatewayService:
                 "total_tokens": total_tokens,
                 "cost_usd": cost_usd,
                 "credits_used": credits_used,
+                "shadow_cost_usd": charge["shadow_cost_usd"],
+                "shadow_credits": charge["shadow_credits"],
                 "feature": "explain-json",
                 "status": "success",
             },

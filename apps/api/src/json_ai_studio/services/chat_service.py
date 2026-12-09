@@ -642,6 +642,7 @@ async def _run_turn(
     outcome: dict[str, Any] = {}
     held: tuple[str, str, dict[str, Any] | None] | None = None
     persisted = False
+    usage_events: list[dict[str, Any]] = []
     try:
         async for event_text in _stream_llm(
             session.get("id", "chat-session"),
@@ -656,6 +657,8 @@ async def _run_turn(
             resume=resume_trace,
         ):
             event, payload = parse_sse(event_text)
+            if event == "usage" and payload is not None:
+                usage_events.append(payload)
             if event in _STOP_EVENTS:
                 held = (event_text, event, payload)
                 continue
@@ -731,6 +734,8 @@ async def _run_turn(
                     assistant_turn["bulk"] = outcome["bulk"]
                 if outcome.get("question"):
                     assistant_turn["question"] = outcome["question"]
+                for usage_event in usage_events:
+                    chat_history_service.add_usage(assistant_turn, usage_event)
                 if resume is None:
                     chat_history_service.append_turns(
                         session, user_turn, assistant_turn

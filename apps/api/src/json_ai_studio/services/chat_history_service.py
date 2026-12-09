@@ -63,6 +63,37 @@ def make_turn(
     return turn
 
 
+def add_usage(turn: dict[str, Any], event: dict[str, Any] | None) -> None:
+    """Add one SSE `usage` event (gateway._make_usage_event) to a turn's
+    `usage` (ChatTurn.usage): tokens, real cost and shadow cost summed, so a
+    resumed turn shows what all its calls cost together."""
+    if not event:
+        return
+    tokens = event.get("tokens") or {}
+    usage = turn.setdefault(
+        "usage",
+        {
+            "model": None,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cost_usd": 0.0,
+            "credits_used": 0.0,
+            "shadow_cost_usd": 0.0,
+            "shadow_credits": 0.0,
+        },
+    )
+    usage["model"] = event.get("model") or usage.get("model")
+    usage["prompt_tokens"] += int(tokens.get("prompt") or 0)
+    usage["completion_tokens"] += int(tokens.get("completion") or 0)
+    for key, digits in (
+        ("cost_usd", 6),
+        ("credits_used", 3),
+        ("shadow_cost_usd", 6),
+        ("shadow_credits", 3),
+    ):
+        usage[key] = round(usage[key] + float(event.get(key) or 0), digits)
+
+
 def append_turns(session: dict[str, Any], *turns: dict[str, Any]) -> None:
     """Append turns and prune the oldest beyond the stored-turn cap."""
     history = _history(session)

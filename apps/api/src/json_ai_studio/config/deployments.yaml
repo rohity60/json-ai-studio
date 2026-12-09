@@ -51,6 +51,12 @@
 #   rate_limit_retry_max_wait_s longer provider hints → fail (10)
 # Retries always wait for their pacing slot and token budget; failed calls
 # stay counted (Google counts them).
+#
+# shadow_pricing: {prompt_per_1m, completion_per_1m} USD per 1M tokens, used
+# for models this deployment bills at $0 (free tiers). Each call logs
+# shadow_cost_usd / shadow_credits (1 credit = $0.001) for token tracking and
+# pricing; they count against credit quotas only with
+# SHADOW_CREDITS_ENFORCE=true. Omit = no shadow cost.
 
 deployments:
   # Disabled 2026-11-12: nvidia_nim (Nemotron) is the default now — better
@@ -114,6 +120,13 @@ deployments:
     # Inline vs skeleton is decided by LLM_MAX_INLINE_CHARS (~49k tokens),
     # not by this; it caps the skeleton's first call (else input_too_large).
     context_tokens: 262144
+    # Free trial key → $0. Shadow price = a typical paid host for Nemotron 3
+    # Super 120B-A12B (DeepInfra ~$0.10 in / $0.50 out per 1M, 2026-12-07;
+    # OpenRouter $0.08-0.09 / $0.45, Nebius $0.30 in). Revisit with
+    # the real provider if we move off the free key.
+    shadow_pricing:
+      prompt_per_1m: 0.10
+      completion_per_1m: 0.50
     # Free trial key: NVIDIA publishes no fixed number (varies by model and
     # load; see your build.nvidia.com account); 40 RPM is the widely
     # reported cap. Not enforced in a probe (180 calls in ~1 min, all 200,

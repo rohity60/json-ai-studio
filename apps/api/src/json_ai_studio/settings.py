@@ -157,6 +157,12 @@ class Settings(BaseSettings):
     # a single GLOBAL pool across all anonymous users, and the real free-tier
     # ceiling is requests/min + requests/day (Google free ≈ 10-15 RPM), not
     # tokens — see anon_requests_per_minute.
+    # Shadow credits (deployments.yaml `shadow_pricing`): free-model calls are
+    # always logged with their shadow cost. False = tracking only, quotas see
+    # the real cost ($0). True = shadow credits count against monthly credit
+    # quotas like paid ones. Careful: the anonymous pool is one GLOBAL pool.
+    shadow_credits_enforce: bool = False
+
     anon_monthly_credit_limit: int = 10_000
     anon_per_minute_token_limit: int = 150_000
     anon_requests_per_minute: int = 10
