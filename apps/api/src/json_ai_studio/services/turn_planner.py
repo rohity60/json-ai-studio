@@ -166,7 +166,12 @@ def plan_turn(
 
     histories = [history, []] if history else [[]]
 
-    # 1. Inline: one call, no tools.
+    # 1. Inline: one call, no tools. With tools available, inline is also
+    # capped by LLM_INLINE_MAX_PROMPT_TOKENS whatever the deployment budget.
+    inline_limit = limit
+    ceiling = settings.llm_inline_max_prompt_tokens
+    if tools_ok and ceiling > 0:
+        inline_limit = min(limit, ceiling)
     if not is_skeleton_mode(working_json):
         for hist in histories:
             prompt = build_system_prompt(
@@ -174,8 +179,19 @@ def plan_turn(
             )
             msgs = messages_for(prompt, hist)
             raw, cost = estimate(msgs)
-            if cost <= limit:
+            if cost <= inline_limit:
                 return _log(TurnPlan("inline", msgs, None, 0, raw), limit, cost)
+            if hist and cost <= limit:
+                # Only the ceiling blocks: keep the conversation and go
+                # skeleton + tools rather than inline without history (a
+                # short answer to the model's question needs that history).
+                break
+        if inline_limit < limit:
+            logger.info(
+                "turn plan inline over ceiling est_tokens=%d ceiling=%d -> skeleton",
+                cost,
+                inline_limit,
+            )
 
     # 2. Skeleton (+ tools). Only the first call must fit: later tool
     # rounds reserve their actual size and wait for the window if needed.

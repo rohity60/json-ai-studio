@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import logging.config
 from pathlib import Path
+from typing import Any
 
 from .settings import get_settings
 
@@ -103,6 +104,44 @@ def _build_config() -> dict:
     }
 
 
+class UnknownPath404Filter(logging.Filter):
+    """Demote uvicorn access lines for 404s on paths no route serves
+    (scanner probes: /.env, /.git/config, actuator, phpinfo — prod 2026-12
+    flooded app.log) to DEBUG. 404s from real routes (unknown session id)
+    stay at INFO. Routes are registered by main via ``set_known_routes``;
+    until then every 404 counts as unknown."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.route_patterns: list[Any] = []
+
+    def _known(self, path: str) -> bool:
+        path = path.split("?", 1)[0]
+        return any(p.match(path) for p in self.route_patterns)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if not (isinstance(args, tuple) and len(args) >= 5 and args[4] == 404):
+            return True
+        if self._known(str(args[2])):
+            return True
+        record.levelno, record.levelname = logging.DEBUG, "DEBUG"
+        return logging.getLogger(record.name).isEnabledFor(logging.DEBUG)
+
+
+_access_404_filter = UnknownPath404Filter()
+
+
+def set_known_routes(routes: Any) -> None:
+    """Tell the access-log filter which paths the app serves."""
+    _access_404_filter.route_patterns = [
+        r.path_regex for r in routes if getattr(r, "path_regex", None) is not None
+    ]
+
+
 def configure() -> None:
     """Apply logging config from Settings. Safe to call multiple times."""
     logging.config.dictConfig(_build_config())
+    access = logging.getLogger("uvicorn.access")
+    if _access_404_filter not in access.filters:
+        access.addFilter(_access_404_filter)

@@ -195,6 +195,17 @@ export default function ChatPanel({ onGoToUpload, onNewJson, suggestions }: {
     setStarterPrompts(peekStarterPrompts());
   }, []);
 
+  // Post-upload nudge: a built-in sample (landing "Try it on sample JSON",
+  // /studio?sample=…) was loaded — prod 2026-12 showed most of those
+  // sessions never sent a message. Pre-fill the first suggested edit so
+  // one press of Send runs it.
+  useEffect(() => {
+    if (suggestions?.length && state.conversationHistory.length === 0) {
+      setInput((prev) => prev || suggestions[0]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [suggestions]);
+
   // Scroll ONLY the messages list. scrollIntoView also scrolls ancestor
   // containers (overflow-hidden boxes scroll programmatically), which pushed
   // the Chat/Upload tab bar out of view once the history grew.
@@ -288,11 +299,22 @@ export default function ChatPanel({ onGoToUpload, onNewJson, suggestions }: {
 
           {state.conversationHistory.length === 0 && hasJson && (
              <div className="text-center text-muted-foreground mt-8">
-              <p className="text-sm mb-3">
-                {starterPrompts.length > 0
-                  ? 'Try one of these to get started'
-                  : 'Send a message to start editing your JSON'}
-              </p>
+              {suggestions?.length ? (
+                <div className="mb-3" data-testid="sample-nudge">
+                  <p className="text-sm font-medium text-gray-800">
+                    Sample loaded — now ask the AI to change it
+                  </p>
+                  <p className="text-xs mt-1">
+                    Pick an edit below, or press Send to run the one already typed in the box.
+                  </p>
+                </div>
+              ) : (
+                <p className="text-sm mb-3">
+                  {starterPrompts.length > 0
+                    ? 'Try one of these to get started'
+                    : 'Send a message to start editing your JSON'}
+                </p>
+              )}
               <div className="flex flex-wrap justify-center gap-2">
                 {(suggestions?.length
                   ? suggestions

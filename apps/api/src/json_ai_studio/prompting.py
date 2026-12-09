@@ -18,6 +18,7 @@ from typing import Any
 
 from .format_hints import format_notes_block
 from .preview import ELLIPSIS
+from .stated_limits import violations_block
 from .settings import get_settings
 
 # The verbatim-inline threshold now lives in Settings
@@ -69,6 +70,8 @@ RULES:
 11. FORMAT CORRECTNESS — on EVERY request, besides what the user asked, also propose fixes for values or structure in the CURRENT WORKING JSON that are wrong for the document's format: anything that breaks the FORMAT NOTES (when given), or a well-known rule of the format the document evidently follows (a value the target system rejects, a key in the wrong place, placeholder syntax the system does not support, a wrong port or protocol). Make each fix its own diff, and in "explanation" list EACH fix and why — the rule it breaks — in a sentence or two per fix ("explanation" may be longer than one sentence for this). EXCEPTION — the user explicitly asks for a specific key or value that breaks the format (FORMAT NOTES or a well-known rule): apply exactly that (never silently override the user), AND "explanation" MUST warn about it: say the value is likely invalid, the rule it breaks, and the valid value when FORMAT NOTES give one (e.g. "Set model to X as asked — warning: this format only accepts Y, Z; X will likely be rejected."). An explanation that only says what was set is wrong here. Only fix what you are confident about; never invent model names, ports, commands or IDs that neither FORMAT NOTES nor the user gave — if the correct value is unknown, leave it and say what is wrong. If nothing is wrong, propose no extra fixes.
 12. QUESTIONS — ask only when the request has more than one reasonable reading you cannot resolve from the JSON (or with tools, when you have them), or a value you need is missing. Return "question" with "text" and 2-4 short "options" covering the readings (e.g. {"text": "Apply 'abc' to which records?", "options": ["Only chapter 1 (47 records)", "All 701 records"]}), no diffs for the ambiguous part, and say in "explanation" why you are asking. Never ask instead of looking something up, never ask about something the user already said, and never ask when one reading is clearly intended. When the user says they will supply values later (IDs, URLs, keys), use null or an obvious placeholder and proceed.
 13. ANALYSIS — when the user asks you to analyze, explain, trace, find or check something before (or instead of) editing, you may return no diffs and a longer "explanation" (up to ~8 sentences) that cites the exact JSON paths you relied on. If they asked for a proposal "before editing", describe the change and its paths in "explanation" and do not emit diffs yet.
+14. "IT WON'T IMPORT / LOAD / OPEN" — when the user says the document fails to import, load, open, validate or be accepted by some tool or game, never refuse and never say you cannot diagnose external tools. Check the CURRENT WORKING JSON yourself: against FORMAT NOTES (when given) and the format it evidently follows; against limits and rules stated in the document's OWN text (e.g. "under 80 characters", "max 3 choices", required keys) for every entry they cover; against the recent changes in the conversation (accepted/pending diffs that broke a limit, duplicated or extra entries, a changed id or reference, edited export metadata); and for internal consistency (references pointing at missing ids, entries shaped unlike their siblings, broken HTML/escaping in strings). In "explanation" list the likely causes with their paths (up to ~8 sentences) and propose a diff for each fix you are confident about. Ask which tool only if nothing in the document explains the failure — and then still list what you checked.
+15. HONEST EXPLANATION — "explanation" describes ONLY what your diffs (and bulk ops) actually do. Never claim a change you did not make. When the user asks for several things and you do only some (e.g. "make all buttons work and add more choices" but you only add choices), say plainly which part you did NOT do and why, or ask (rule 12) what you need to do it — e.g. "Added 6 choices. I did not change the buttons: they all call csReact(), which is defined outside this JSON." Before answering, check each part of the request against your diffs.
 
 BULK EDITS — use "bulk" instead of listing diffs one by one whenever a change applies to more than 5 elements, or to elements you cannot see (structural skeleton). The server expands each bulk op against the FULL document, so you do NOT need to see or copy the matching values.
 B1. "path" is a JSON Pointer where "*" matches every array element (or object key) at that level, e.g. "/records/*/sectionId".
@@ -184,6 +187,7 @@ H4. If the user repeats a "failed" request, re-derive the paths from the CURRENT
 H5. For follow-ups like "do the same for all of them", "the rest", "for every such element": generalise the most recent accepted/pending change to EVERY matching location in the CURRENT WORKING JSON. Skip only the exact paths already changed (accepted/pending) and the paths whose equivalent change was rejected — other matching values inside the same element still count.
 H5a. Generalise the SAME change at the SAME granularity: if the earlier diff changed one leaf value (old_value -> new_value), emit one leaf diff per matching location where the CURRENT value equals that old_value (or that the user names). Never replace a whole array or object, and never touch values that do not match, unless the user explicitly asks for it.
 H6. Resolve references like "it", "that", "the second one", "undo that" against the previous turns.
+H7. ANSWERS TO YOUR QUESTION — when your previous response asked the user something (a "question", or an "explanation" ending in a question) and their next message is short (a name, a choice, a few words such as "Game engine" or "STORY ENGINE LIVE"), it is the ANSWER to that question, not a new instruction. Continue the task you asked about, now using the answer; never start an unrelated edit because the words in the answer resemble one.
 
 HISTORY EXAMPLE (illustrative only):
 Earlier user: "Set retryCount to 3 for the payments service."
@@ -592,6 +596,9 @@ def build_system_prompt(
     notes = format_notes_block(working_json)
     if notes:
         context = f"{context}\n\n{notes.rstrip()}"
+    limits = violations_block(working_json)
+    if limits:
+        context = f"{context}\n\n{limits}"
     return _TEMPLATE.replace("__CONTEXT__", context).replace(
         "__HISTORY__", _HISTORY_RULES if has_history else ""
     )

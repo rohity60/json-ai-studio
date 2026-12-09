@@ -20,9 +20,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import llm_clients
 from .controllers import routers
 from .db.database import dispose_engine, init_engine
 from .logging_config import configure as _configure_logging
+from .logging_config import set_known_routes
 from .settings import get_settings
 
 
@@ -48,6 +50,7 @@ async def lifespan(app: FastAPI):
     yield
     logger.debug("disposing database engine")
     await dispose_engine()
+    await llm_clients.aclose()
     logger.info("JSON AI Studio API shutdown complete")
 
 
@@ -68,3 +71,6 @@ _configure_logging()
 
 for router in routers:
     app.include_router(router)
+
+# Scanner 404s on paths no route serves go to DEBUG (logging_config).
+set_known_routes(app.routes)

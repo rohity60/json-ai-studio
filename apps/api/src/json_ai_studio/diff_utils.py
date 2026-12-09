@@ -480,6 +480,46 @@ def _star_add_to_append(diffs: list[dict[str, Any]], doc: Any) -> list[dict[str,
     return out
 
 
+def _drop_double_appends(diffs: list[dict[str, Any]], doc: Any) -> list[dict[str, Any]]:
+    """An add at '/list/<len>' (append, numbered) and an add at '/list/-'
+    with the SAME value in one answer are one append written twice (GeoJSON
+    "close the loop", prod 2026-12: diffs=2 while the explanation described
+    one appended coordinate) — keep the '-' one. Two '-' adds, or two
+    numbered ones, are left alone: those may be meant."""
+    numbered: dict[tuple[str, ...], list[int]] = {}
+    dashed: dict[tuple[str, ...], list[Any]] = {}
+    for i, d in enumerate(diffs):
+        try:
+            if _resolve_op(d) != "add":
+                continue
+            parts = _split_path(d.get("path", ""))
+        except DiffApplyError:
+            continue
+        if not parts:
+            continue
+        parent = tuple(parts[:-1])
+        if parts[-1] == "-":
+            dashed.setdefault(parent, []).append(d.get("new_value"))
+        elif parts[-1].isdigit():
+            exists, target = _current_value(doc, list(parent))
+            if exists and isinstance(target, list) and int(parts[-1]) == len(target):
+                numbered.setdefault(parent, []).append(i)
+    drop: set[int] = set()
+    for parent, idxs in numbered.items():
+        values = list(dashed.get(parent, []))
+        for i in idxs:
+            value = diffs[i].get("new_value")
+            if value in values:
+                values.remove(value)
+                drop.add(i)
+                logger.info(
+                    "normalise double append dropped %s (same value appended "
+                    "via '-')",
+                    diffs[i].get("path"),
+                )
+    return [d for i, d in enumerate(diffs) if i not in drop]
+
+
 def normalise_diffs(diffs: list[dict[str, Any]], doc: Any) -> list[dict[str, Any]]:
     """Server-side index repair before applying a model answer (snapshot
     convention, prompt rule 4). Order: '*' adds → '-', delete/modify
@@ -487,6 +527,7 @@ def normalise_diffs(diffs: list[dict[str, Any]], doc: Any) -> list[dict[str, Any
     they read the element the diff finally points at), sequential append
     runs folded."""
     diffs = _star_add_to_append(list(diffs), doc)
+    diffs = _drop_double_appends(diffs, doc)
     diffs = _retarget_by_old_value(diffs, doc)
     diffs = _expand_from_markers(diffs, doc)
     diffs = _create_missing_parents(diffs, doc)
