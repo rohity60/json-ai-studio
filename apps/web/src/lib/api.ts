@@ -100,6 +100,21 @@ export type ChatTurn = {
     error_code?: TurnErrorCode | null;
     /** Failed turns: paths the model had read before it stopped. */
     read_paths?: string[] | null;
+    /** Assistant turns that called the model: tokens + cost (spec TurnUsage). */
+    usage?: TurnUsage | null;
+};
+
+/** Tokens and cost of one assistant turn (spec TurnUsage; SSE `usage` event
+ *  carries the same numbers). 1 credit = $0.001. shadow_* = what a free-model
+ *  turn would cost at a typical paid price; 0 for paid models. */
+export type TurnUsage = {
+    model?: string | null;
+    prompt_tokens: number;
+    completion_tokens: number;
+    cost_usd: number;
+    credits_used: number;
+    shadow_cost_usd: number;
+    shadow_credits: number;
 };
 
 export type TurnStatus = 'complete' | 'failed' | 'interrupted';

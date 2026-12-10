@@ -202,14 +202,31 @@ function Cell({ v }: { v: boolean | 'partial' }) {
   return <X className="mx-auto h-5 w-5 text-gray-300" aria-label="No" />;
 }
 
-function Shot({ src, alt }: { src: string; alt: string }) {
+function Shot({
+  src,
+  alt,
+  priority = false,
+  width,
+  height,
+}: {
+  src: string;
+  alt: string;
+  priority?: boolean;
+  width?: number;
+  height?: number;
+}) {
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
       src={src}
       alt={alt}
+      width={width}
+      height={height}
       className="w-full rounded-xl border border-gray-200 shadow-lg ring-1 ring-black/5"
-      loading="lazy"
+      // Hero is the LCP element: load eagerly at high priority. Others stay lazy.
+      loading={priority ? 'eager' : 'lazy'}
+      fetchPriority={priority ? 'high' : undefined}
+      decoding={priority ? 'sync' : 'async'}
     />
   );
 }
@@ -294,7 +311,13 @@ export default async function LandingV2() {
 
           {/* Hero screenshot */}
           <div className="mx-auto mt-14 max-w-5xl">
-            <Shot src="/landing/hero.png" alt="JSON AI Studio — AI chat, JSON tree and diff workspace" />
+            <Shot
+              src="/landing/hero.webp"
+              alt="JSON AI Studio — AI chat, JSON tree and diff workspace"
+              priority
+              width={1600}
+              height={1000}
+            />
           </div>
         </section>
 
@@ -312,7 +335,7 @@ export default async function LandingV2() {
               <Link href="/ai-json-assistant" className="text-purple-700 underline">
                 AI assistant for JSON
               </Link>{' '}
-              — built specifically for developers working with JSON every day.
+              — built for developers, product managers, analysts and anyone working with JSON.
             </p>
           </div>
         </section>
@@ -469,7 +492,7 @@ export default async function LandingV2() {
             <div className="text-center">
               <h2 className="text-3xl font-bold tracking-tight md:text-4xl">Popular Use Cases</h2>
               <p className="mt-4 text-gray-600">
-                What developers use the AI JSON editor and validator for every day.
+                What developers, PMs and analysts use the AI JSON editor and validator for every day.
               </p>
             </div>
             <div className="mt-12 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">

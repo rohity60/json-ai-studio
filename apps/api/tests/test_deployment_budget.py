@@ -270,6 +270,32 @@ def test_history_dropped_before_shrinking_view():
     assert len(plan.messages) == 2  # system + user, history dropped
 
 
+def test_inline_ceiling_sends_big_docs_to_skeleton_despite_big_budget(monkeypatch):
+    """Prod 2026-12: budget 245k let a 47.5k-token prompt go inline (27 s);
+    the same doc as skeleton + tools ran ~12-16k per call."""
+    dep = _deployment(tpm=1_000_000)  # budget far above the doc
+    plan = plan_turn(RECORDS, "hi", [], dep, "fake/m")
+    assert plan.mode == "inline"  # ~15k tokens < 24k default ceiling
+
+    monkeypatch.setenv("LLM_INLINE_MAX_PROMPT_TOKENS", "10000")
+    get_settings.cache_clear()
+    plan = plan_turn(RECORDS, "hi", [], dep, "fake/m")
+    assert plan.mode == "skeleton" and plan.toolbox is not None
+    assert plan.max_rounds == get_settings().chat_tool_max_rounds
+
+
+def test_inline_ceiling_ignored_without_tools_or_when_off(monkeypatch):
+    monkeypatch.setenv("LLM_INLINE_MAX_PROMPT_TOKENS", "10000")
+    get_settings.cache_clear()
+    no_tools = _deployment(tpm=1_000_000, tools=False)
+    assert plan_turn(RECORDS, "hi", [], no_tools, "fake/m").mode == "inline"
+
+    monkeypatch.setenv("LLM_INLINE_MAX_PROMPT_TOKENS", "0")
+    get_settings.cache_clear()
+    dep = _deployment(tpm=1_000_000)
+    assert plan_turn(RECORDS, "hi", [], dep, "fake/m").mode == "inline"
+
+
 def test_without_tools_falls_back_to_skeleton_or_too_large():
     plan = plan_turn(RECORDS, "hi", [], _deployment(tpm=16_000, tools=False), "fake/m")
     assert isinstance(plan, TurnPlan)
@@ -805,3 +831,18 @@ def test_retry_schedule_policy_parsing():
     assert [transient_wait(default, n) for n in (1, 2)] == [3, 6]
     with pytest.raises(ValueError):
         DeploymentPolicy.from_config({"transient_retry_schedule_s": 5})
+
+
+def test_inline_ceiling_keeps_history_and_goes_skeleton(monkeypatch):
+    """Ceiling blocks inline WITH history: keep the conversation (skeleton +
+    tools), never inline with history dropped."""
+    monkeypatch.setenv("LLM_INLINE_MAX_PROMPT_TOKENS", "16000")
+    get_settings.cache_clear()
+    history = [
+        {"role": "user", "content": "x" * 8_000},
+        {"role": "assistant", "content": "y" * 8_000},
+    ]
+    dep = _deployment(tpm=1_000_000)
+    plan = plan_turn(RECORDS, "Twine", history, dep, "fake/m")
+    assert plan.mode == "skeleton"
+    assert len(plan.messages) == 4  # system + history pair + user

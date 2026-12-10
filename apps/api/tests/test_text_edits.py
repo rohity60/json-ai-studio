@@ -431,4 +431,7 @@ class TestLooseFind:
     def test_prompt_rule_for_whole_rewrites(self):
         prompt = build_system_prompt({"a": 1}, mode="inline")
         assert "X4. Translating, rewriting or restyling a WHOLE string" in prompt
-        assert '"path": "/agent/script", "operation": "modify", "old_value": null' in prompt
+        assert (
+            '"path": "/agent/script", "operation": "modify", "old_value": null'
+            in prompt
+        )

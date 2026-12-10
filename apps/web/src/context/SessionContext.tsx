@@ -11,6 +11,7 @@ import { showTooLargeModal } from '../components/TooLargeModal';
 import { trackEvent } from '../lib/gtagConversion';
 import { applyProgressEvent, legacyProgressText, newProgress, type TurnProgress } from '../lib/progress';
 import { newJobUi, phaseOf, type JobPhase, type JobUi } from '../lib/reviewJob';
+import { usageFromEvent } from '../lib/usage';
 
 // A request is rate-limited when the backend answered HTTP 429 (status carried
 // on the error) or the message otherwise mentions 429.
@@ -369,6 +370,9 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         // popup shown
         } else if (err.message?.includes('401') || err.message?.includes('API key')) {
         toast.error('Auth required. Refresh page to get a new key.');
+        } else if (typeof err?.detail === 'string') {
+        // Server's reason (invalid JSON with line/column, too large).
+        toast.error(err.detail);
         } else {
         toast.error(String(err));
         }
@@ -462,6 +466,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     // Whole-document review too large for one turn (ADR-0026): the server
     // proposes a batch job instead of calling the model.
     let jobProposal: api.JobProposal | null = null;
+    // Tokens + cost of this turn (SSE `usage`, once before `complete`).
+    let usage: api.TurnUsage | null = null;
     // Turn stored as failed (ADR-0028): rendered inline with Continue
     // instead of the provider-error popup.
     let failure: api.TurnErrorEvent | null = null;
@@ -524,6 +530,9 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         if (chunk.type === 'diff' && chunk.data.entry) {
           diffs.push(chunk.data.entry);
           structureChanged = true;
+          } else if (chunk.type === 'usage') {
+          usage = usageFromEvent(chunk.data, usage);
+          structureChanged = true;
           } else if (chunk.type === 'complete' && chunk.data.working_json) {
             // Capture the brand new JSON emitted from your API response
           activeJson = chunk.data.working_json;
@@ -571,6 +580,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
                   progress: textAccumulator ? { ...progress, finishedAt: progress.finishedAt ?? Date.now() } : progress,
                   diffs: [...diffs],
                   question,
+                  ...(usage ? { usage } : {}),
                   ...(jobProposal ? { kind: 'job_proposal' as const, job_proposal: jobProposal } : {}),
                   };
                 }

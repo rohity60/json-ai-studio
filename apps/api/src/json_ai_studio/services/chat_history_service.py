@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, Iterable
 from uuid import uuid4
 
@@ -61,6 +62,37 @@ def make_turn(
         turn["status"] = status
         turn["error_code"] = error_code
     return turn
+
+
+def add_usage(turn: dict[str, Any], event: dict[str, Any] | None) -> None:
+    """Add one SSE `usage` event (gateway._make_usage_event) to a turn's
+    `usage` (ChatTurn.usage): tokens, real cost and shadow cost summed, so a
+    resumed turn shows what all its calls cost together."""
+    if not event:
+        return
+    tokens = event.get("tokens") or {}
+    usage = turn.setdefault(
+        "usage",
+        {
+            "model": None,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cost_usd": 0.0,
+            "credits_used": 0.0,
+            "shadow_cost_usd": 0.0,
+            "shadow_credits": 0.0,
+        },
+    )
+    usage["model"] = event.get("model") or usage.get("model")
+    usage["prompt_tokens"] += int(tokens.get("prompt") or 0)
+    usage["completion_tokens"] += int(tokens.get("completion") or 0)
+    for key, digits in (
+        ("cost_usd", 6),
+        ("credits_used", 3),
+        ("shadow_cost_usd", 6),
+        ("shadow_credits", 3),
+    ):
+        usage[key] = round(usage[key] + float(event.get(key) or 0), digits)
 
 
 def append_turns(session: dict[str, Any], *turns: dict[str, Any]) -> None:
@@ -212,6 +244,71 @@ def _compact_user(content: str) -> str:
     return f"{head}…({omitted} chars omitted){tail}"
 
 
+# -- Short answers to the model's own question --------------------------------
+
+# A reply this short right after the assistant asked something is an answer,
+# not a new instruction (prod 2026-12: "Game engine or visual novel tool" and
+# "STORY ENGINE LIVE" were read as fresh requests; the second one got 7 new
+# story choices instead of the import diagnosis the user was answering).
+_ANSWER_MAX_WORDS = 8
+_ANSWER_MAX_CHARS = 80
+_QUESTION_MAX_CHARS = 300
+
+
+def asked_question(assistant_content: str) -> str | None:
+    """The question an assistant reply (replay JSON) asked, if any: its
+    ``question.text``, else the last sentence of ``explanation`` ending in
+    "?"."""
+    try:
+        payload = json.loads(assistant_content)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    q = payload.get("question")
+    if isinstance(q, dict) and isinstance(q.get("text"), str) and q["text"].strip():
+        text = q["text"].strip()
+        options = [o for o in q.get("options") or [] if isinstance(o, str)]
+        if options:
+            text += " (options: " + " / ".join(options) + ")"
+        return text[:_QUESTION_MAX_CHARS]
+    explanation = payload.get("explanation")
+    if not isinstance(explanation, str) or "?" not in explanation:
+        return None
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", explanation)]
+    asked = [s for s in sentences if s.endswith("?")]
+    return asked[-1][:_QUESTION_MAX_CHARS] if asked else None
+
+
+def is_short_reply(message: str) -> bool:
+    text = message.strip()
+    return bool(text) and (
+        len(text) <= _ANSWER_MAX_CHARS and len(text.split()) <= _ANSWER_MAX_WORDS
+    )
+
+
+def frame_answer(question: str, message: str) -> str:
+    return (
+        f"{message}\n\n(This is my reply to your previous question: "
+        f'"{question}" — treat it as the answer and continue THAT task with '
+        "it; it is not a new, separate instruction. Only if it clearly does "
+        "not answer the question, handle it as a new request.)"
+    )
+
+
+def frame_reply(history: list[dict[str, str]], message: str) -> str:
+    """``message`` as the model should see it this turn: framed as the
+    answer when the latest replayed assistant turn asked a question and the
+    reply is short (prompt rule H7). Stored history keeps the raw text."""
+    if not history or not is_short_reply(message):
+        return message
+    last = history[-1]
+    if last.get("role") != "assistant":
+        return message
+    question = asked_question(last.get("content", ""))
+    return frame_answer(question, message) if question else message
+
+
 def _replayable_pairs(
     session: dict[str, Any], exclude: set[str] | None = None
 ) -> list[list[dict[str, str]]]:
@@ -278,6 +375,8 @@ def _replayable_pairs(
             )
             pending_user = None
     flush_job()
+    for prev, pair in zip(pairs, pairs[1:]):
+        pair[0]["content"] = frame_reply(prev, pair[0]["content"])
     for pair in pairs[:-1]:
         pair[0]["content"] = _compact_user(pair[0]["content"])
     return pairs

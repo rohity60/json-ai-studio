@@ -6,8 +6,8 @@
     "google_ai_studio": {"min_pass_rate": 0.85, "model": "gemma-4-26b-a4b-it", "measured": "12/13 (2 provider skips)"}
   },
   "chat_history": {
-    "ollama_local": {"min_pass_rate": null, "measured": "11-12/21 on 2026-11-26 (old prompt 6/21)"},
-    "nvidia_nim": {"min_pass_rate": null, "measured": "18-20/21 on 2026-11-26 (old prompt 18/21)"},
+    "ollama_local": {"min_pass_rate": null, "measured": "11-12/21 on 2026-11-26 (old prompt 6/21); 32/45 on 2026-12-07 with prod-2026-12 story cases (those 22/24)"},
+    "nvidia_nim": {"min_pass_rate": null, "measured": "18-20/21 on 2026-11-26 (old prompt 18/21); 41/45 on 2026-12-07; prod-2026-12 story cases 40/40 over 5 runs after stated_limits"},
     "google_ai_studio": {"min_pass_rate": null}
   },
   "json_tools": {

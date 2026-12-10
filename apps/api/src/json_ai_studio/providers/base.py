@@ -92,6 +92,13 @@ class DeploymentProvider(ABC):
         # Minimum seconds between call starts on this deployment, across all
         # turns and users (ADR-0025). 0 = no pacing.
         self.min_call_interval_s: float = float(cfg.get("min_call_interval_s") or 0)
+        # Shadow price for models the provider bills at $0 (free tiers):
+        # (prompt, completion) USD per 1K tokens, from yaml `shadow_pricing`
+        # given per 1M tokens. Lets free-model turns report what they would
+        # have cost (token tracking, pricing decisions). None = no shadow.
+        self.shadow_pricing: tuple[float, float] | None = _parse_shadow_pricing(
+            self.name, cfg.get("shadow_pricing")
+        )
         # Provider facts + retry caps (PRD B B-19): `policy:` block, Settings
         # defaults for anything omitted.
         self.policy: DeploymentPolicy = DeploymentPolicy.from_config(
@@ -193,3 +200,39 @@ class DeploymentProvider(ABC):
         if model.startswith(self.model_prefix):
             model = model[len(self.model_prefix) :]
         return self.PRICING.get(model, (0.0, 0.0))
+
+    def shadow_cost(
+        self, model: str, prompt_tokens: int, completion_tokens: int
+    ) -> float:
+        """USD this call would cost at the shadow price; 0.0 when the model
+        has a real (non-zero) price or the deployment sets no shadow price."""
+        if self.shadow_pricing is None or any(self.pricing(model)):
+            return 0.0
+        prompt_rate, completion_rate = self.shadow_pricing
+        return round(
+            (prompt_tokens * prompt_rate + completion_tokens * completion_rate) / 1000,
+            6,
+        )
+
+
+def _parse_shadow_pricing(name: str, raw: Any) -> tuple[float, float] | None:
+    """yaml `shadow_pricing: {prompt_per_1m, completion_per_1m}` (USD per 1M
+    tokens) -> (prompt, completion) USD per 1K tokens, or None if absent."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"shadow_pricing for {name} must be a mapping with "
+            "prompt_per_1m and completion_per_1m"
+        )
+    try:
+        prompt = float(raw["prompt_per_1m"])
+        completion = float(raw["completion_per_1m"])
+    except (KeyError, TypeError, ValueError) as e:
+        raise ValueError(
+            f"shadow_pricing for {name} needs numeric prompt_per_1m and "
+            "completion_per_1m"
+        ) from e
+    if prompt < 0 or completion < 0:
+        raise ValueError(f"shadow_pricing for {name} must not be negative")
+    return (prompt / 1000, completion / 1000)

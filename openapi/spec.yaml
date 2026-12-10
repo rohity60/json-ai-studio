@@ -989,6 +989,14 @@ paths:
             data: {"retry_after":8,"reason":"tokens","step":2,
                    "message":"This AI model's per-minute limit is used up — continuing shortly"}
 
+        Cost event. Non-terminal, once per model turn, before complete:
+          - "usage" — tokens and cost of the turn's model call(s); the
+            stored assistant turn carries the same numbers (ChatTurn.usage).
+            data: {"cost_usd":0.0,"credits_used":0.0,"shadow_cost_usd":0.014968,
+                   "shadow_credits":14.968,"model":"...","provider":"nvidia_nim",
+                   "tokens":{"prompt":110342,"completion":7871,"total":118213}}
+            shadow_* > 0 only for models the provider bills at $0 (see TurnUsage).
+
         Turn progress events (PRD B §8). Non-terminal and additive — clients
         may ignore them. Messages are built server-side from the plan, tool
         results and sizes (never by the model) and contain only JSON paths,
@@ -1773,6 +1781,31 @@ components:
           description: ISO 8601 timestamp of creation
       required: [id, json_data, label, created_at]
 
+    TurnUsage:
+      type: object
+      description: |-
+        Tokens and cost of one assistant turn. 1 credit = $0.001. shadow_* =
+        what the call(s) would cost at the deployment's shadow price when the
+        provider bills the model at $0 (free tier); 0 for paid models.
+        credits_used is what counted against the caller's quota (shadow
+        credits count only when the server enforces them).
+      properties:
+        model:
+          type: string
+          nullable: true
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        cost_usd:
+          type: number
+        credits_used:
+          type: number
+        shadow_cost_usd:
+          type: number
+        shadow_credits:
+          type: number
+
     ChatTurn:
       type: object
       description: |-
@@ -1831,6 +1864,14 @@ components:
               items:
                 type: string
           required: [text]
+        usage:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/TurnUsage'
+          description: |-
+            Assistant turns that called the model (message, job_batch): tokens
+            and cost of all its calls (a resumed turn sums its attempts).
+            Same numbers as the stream's "usage" event.
         job_proposal:
           nullable: true
           allOf:

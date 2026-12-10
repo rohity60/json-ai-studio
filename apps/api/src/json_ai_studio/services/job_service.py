@@ -536,6 +536,7 @@ async def run_batch(
 
         parts: list[str] = []
         stop: str | None = None
+        usage_events: list[dict[str, Any]] = []
         async for event_text in GatewayService.invoke(
             session_id, job["instruction"], principal, "", planner=planner
         ):
@@ -551,6 +552,8 @@ async def run_batch(
             elif event in ("service_unavailable", "error"):
                 stop = "failed"
             else:
+                if event == "usage" and payload is not None:
+                    usage_events.append(payload)
                 yield event_text
 
         if stop == "quota":
@@ -761,6 +764,8 @@ async def run_batch(
             kind="job_batch",
         )
         turn.update(tag)
+        for usage_event in usage_events:
+            chat_history_service.add_usage(turn, usage_event)
         chat_history_service.append_turns(session, turn)
         job["batches"].append(
             {

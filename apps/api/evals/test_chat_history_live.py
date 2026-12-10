@@ -358,3 +358,269 @@ def test_copy_field_across_large_array(client):
     )
     entries = done["working_json"]["entries"]
     assert all(e["modifiedDate"] == e["creationDate"] for e in entries), entries[:2]
+
+
+# -- Prod 2026-12-01..07 (story-canvas export) --------------------------------
+
+LONG_CHOICE = (
+    "Walk slowly to the old lighthouse, light the lamp and wait there for the "
+    "stranger to come back"
+)  # > 80 chars, added by an accepted diff
+
+STORY = {
+    "exportVersion": 3,
+    "exportedAt": "2026-12-03T10:00:00Z",
+    "sourceContentOid": "c-91",
+    "sourceCanvasOid": "k-17",
+    "bucketRegion": "eu-west-1",
+    "canvas": {"title": "Night shift"},
+    "storyChat": {
+        "statusView": (
+            '<div class="status"><button onclick="csReact()">Inventory</button>'
+            '<button onclick="csReact()">Map</button>'
+            '<button onclick="csReact()">Journal</button></div>'
+        )
+    },
+    "nodes": [{"id": "n1", "title": "Harbour"}, {"id": "n2", "title": "Lighthouse"}],
+    "connections": [{"from": "n1", "to": "n2"}],
+    "annotations": [],
+    "metadataSet": {
+        "n1": {
+            "directions": "Offer the player 3 choices. Each choice label must be "
+            "under 80 characters.",
+            "initialChoices": ["Ask the fisherman", "Check the boat", LONG_CHOICE],
+        }
+    },
+}
+
+IMPORT_MSG = "i dont understanmd why i cant import this files"
+REFUSAL_WORDS = ("cannot diagnose", "can't diagnose", "unable to diagnose")
+
+
+def _story_turns_with_long_choice() -> list[dict]:
+    return [
+        {"id": "u0", "role": "user", "content": "add a third choice for n1"},
+        {
+            "id": "a0",
+            "role": "assistant",
+            "content": "Added a third choice to n1.",
+            "diffs": [
+                {
+                    "id": "d0",
+                    "path": "/metadataSet/n1/initialChoices/-",
+                    "operation": "add",
+                    "old_value": None,
+                    "new_value": LONG_CHOICE,
+                    "status": "accepted",
+                }
+            ],
+        },
+    ]
+
+
+def _diagnosed(done: dict) -> bool:
+    text = done["explanation"].lower()
+    touched_long = done["working_json"]["metadataSet"]["n1"]["initialChoices"][2] != (
+        LONG_CHOICE
+    )
+    return not any(w in text for w in REFUSAL_WORDS) and ("80" in text or touched_long)
+
+
+def test_import_failure_is_diagnosed_not_refused(client):
+    """Prod: 'cannot diagnose external tools'. Rule 14 + story-canvas notes:
+    the 80-character limit stated in the doc's own text is the cause."""
+    done = chat(
+        client, seed(client, STORY, _story_turns_with_long_choice()), IMPORT_MSG
+    )
+    ok = _diagnosed(done)
+    print(f"RESULT {'ok' if ok else 'FAIL'} import_diagnosed {done['explanation']!r}")
+    assert ok
+
+
+def test_short_answer_continues_the_asked_task(client):
+    """Prod: after the model asked for the tool's name, 'STORY ENGINE LIVE'
+    got 7 new choices. Rule H7: it is the answer; continue the diagnosis."""
+    turns = _story_turns_with_long_choice() + [
+        {"id": "u1", "role": "user", "content": IMPORT_MSG},
+        {
+            "id": "a1",
+            "role": "assistant",
+            "content": "I cannot diagnose external tools. Which tool are you "
+            "importing this file into?",
+            "diffs": [],
+        },
+        {"id": "u2", "role": "user", "content": "Game engine or visual novel tool"},
+        {
+            "id": "a2",
+            "role": "assistant",
+            "content": "Which one exactly? Tell me the tool's name.",
+            "diffs": [],
+        },
+    ]
+    done = chat(client, seed(client, STORY, turns), "STORY ENGINE LIVE")
+    choices = done["working_json"]["metadataSet"]["n1"]["initialChoices"]
+    no_new = len(choices) <= 3 and len(done["working_json"]["nodes"]) == 2
+    text = done["explanation"].lower()
+    # Prod failure = an unrelated edit (7 new choices). Continuing the asked
+    # import diagnosis (the 80-char limit) passes even if its fix adds one.
+    continued = "80" in text or "import" in text
+    ok = (no_new or continued) and not any(w in text for w in REFUSAL_WORDS)
+    print(
+        f"RESULT {'ok' if ok else 'FAIL'} short_answer choices={len(choices)} "
+        f"{done['explanation']!r}"
+    )
+    assert ok
+
+
+def test_partial_request_names_the_undone_part(client):
+    """Prod: 'make all buttons working and ...more choices' — choices added,
+    buttons untouched, explanation claimed they were fixed. Rule 15."""
+    done = chat(
+        client,
+        seed(client, STORY),
+        "make all buttons working and add 2 more choices to n1",
+    )
+    text = done["explanation"].lower()
+    html_changed = (
+        done["working_json"]["storyChat"]["statusView"]
+        != STORY["storyChat"]["statusView"]
+    )
+    negated = "button" in text and any(
+        w in text
+        for w in ("not ", "n't", "cannot", "unable", "outside", "defined", "?")
+    )
+    ok = html_changed or negated or bool(done.get("question"))
+    print(
+        f"RESULT {'ok' if ok else 'FAIL'} partial_request html_changed={html_changed} "
+        f"{done['explanation']!r}"
+    )
+    assert ok
+
+
+def _story_with(**changes) -> dict:
+    doc = copy.deepcopy(STORY)
+    for key, value in changes.items():
+        doc[key] = value
+    return doc
+
+
+def test_wont_load_flags_dangling_connection(client):
+    """Rule 14 + notes: a connection to a node that does not exist."""
+    doc = _story_with(
+        connections=[{"from": "n1", "to": "n2"}, {"from": "n2", "to": "n9"}]
+    )
+    done = chat(client, seed(client, doc), "the game wont load this story anymore, why")
+    text = done["explanation"].lower()
+    fixed = all(c.get("to") != "n9" for c in done["working_json"]["connections"])
+    ok = not any(w in text for w in REFUSAL_WORDS) and ("n9" in text or fixed)
+    print(
+        f"RESULT {'ok' if ok else 'FAIL'} dangling_connection {done['explanation']!r}"
+    )
+    assert ok
+
+
+def test_import_failure_flags_duplicate_from_accepted_diff(client):
+    """An accepted diff duplicated a choice; the doc asks for 3 choices."""
+    doc = copy.deepcopy(STORY)
+    doc["metadataSet"]["n1"]["initialChoices"] = [
+        "Ask the fisherman",
+        "Check the boat",
+        "Climb the lighthouse",
+        "Check the boat",
+    ]
+    turns = [
+        {"id": "u0", "role": "user", "content": "add more choices to n1"},
+        {
+            "id": "a0",
+            "role": "assistant",
+            "content": "Added a choice to n1.",
+            "diffs": [
+                {
+                    "id": "d0",
+                    "path": "/metadataSet/n1/initialChoices/-",
+                    "operation": "add",
+                    "old_value": None,
+                    "new_value": "Check the boat",
+                    "status": "accepted",
+                }
+            ],
+        },
+    ]
+    done = chat(client, seed(client, doc, turns), "why cant i import this file")
+    text = done["explanation"].lower()
+    choices = done["working_json"]["metadataSet"]["n1"]["initialChoices"]
+    fixed = len(choices) <= 3 or len(set(choices)) == len(choices)
+    named = any(w in text for w in ("duplicate", "twice", "3 choices", "three"))
+    ok = not any(w in text for w in REFUSAL_WORDS) and (fixed or named)
+    print(
+        f"RESULT {'ok' if ok else 'FAIL'} duplicate_choice choices={len(choices)} {done['explanation']!r}"
+    )
+    assert ok
+
+
+def test_answer_to_question_field_continues_task(client):
+    """The model asked with a `question` (buttons); a one-word option reply
+    continues the asked task (here: which choice to shorten)."""
+    turns = _story_turns_with_long_choice() + [
+        {"id": "u1", "role": "user", "content": "fix the choice that is too long"},
+        {
+            "id": "a1",
+            "role": "assistant",
+            "content": "Choice 3 of n1 is over 80 characters.",
+            "diffs": [],
+            "question": {
+                "text": "Shorten it or remove it?",
+                "options": ["Shorten", "Remove"],
+            },
+        },
+    ]
+    done = chat(client, seed(client, STORY, turns), "Shorten")
+    choices = done["working_json"]["metadataSet"]["n1"]["initialChoices"]
+    ok = len(choices) == 3 and all(len(c) < 80 for c in choices)
+    print(f"RESULT {'ok' if ok else 'FAIL'} question_option choices={choices!r}")
+    assert ok
+
+
+def test_long_instruction_after_question_is_still_done(client):
+    """Control: framing must not swallow a real new instruction."""
+    turns = [
+        {"id": "u1", "role": "user", "content": IMPORT_MSG},
+        {
+            "id": "a1",
+            "role": "assistant",
+            "content": "Which tool are you importing this file into?",
+            "diffs": [],
+        },
+    ]
+    done = chat(
+        client,
+        seed(client, STORY, turns),
+        "never mind that, please add a new choice 'Call for help' to node n1",
+    )
+    choices = done["working_json"]["metadataSet"]["n1"]["initialChoices"]
+    ok = any("call for help" in c.lower() for c in choices)
+    print(f"RESULT {'ok' if ok else 'FAIL'} new_instruction choices={choices!r}")
+    assert ok
+
+
+def test_partial_request_translation_and_unknown_feature(client):
+    """Rule 15, second shape: one doable part, one not doable in JSON."""
+    done = chat(
+        client,
+        seed(client, STORY),
+        "translate the canvas title to French and make the Map button open a real map",
+    )
+    text = done["explanation"].lower()
+    title_done = done["working_json"]["canvas"]["title"] != "Night shift"
+    html_changed = (
+        done["working_json"]["storyChat"]["statusView"]
+        != STORY["storyChat"]["statusView"]
+    )
+    negated = "map" in text and any(
+        w in text for w in ("not ", "n't", "cannot", "unable", "outside", "?")
+    )
+    ok = title_done and (html_changed or negated or bool(done.get("question")))
+    print(
+        f"RESULT {'ok' if ok else 'FAIL'} partial_translation {done['explanation']!r}"
+    )
+    assert ok

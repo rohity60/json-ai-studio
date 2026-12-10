@@ -21,7 +21,11 @@ const siteJsonLd = {
       name: 'JSON AI Studio',
       description:
         'AI assistant for JSON: an AI-powered workspace to format, explain, edit, validate, diff and version JSON using natural language.',
-      applicationCategory: 'DeveloperApplication',
+      applicationCategory: 'UtilitiesApplication',
+      audience: {
+        '@type': 'Audience',
+        audienceType: 'Developers, product managers, analysts and anyone who works with JSON',
+      },
       operatingSystem: 'Web',
       url: SITE_URL,
       featureList: [

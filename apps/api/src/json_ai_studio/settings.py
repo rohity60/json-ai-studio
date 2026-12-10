@@ -59,6 +59,22 @@ class Settings(BaseSettings):
     # hosted models tolerate more, so more docs get full-fidelity values.
     llm_max_inline_chars: int = 120_000
 
+    # Max size of one upload's JSON (env: UPLOAD_MAX_BYTES). Starlette's
+    # multipart default is 1 MB per field, which rejected bigger documents
+    # with a bare 400 (prod 2026-12). Big docs are handled by the turn
+    # planner (skeleton + tools / input_too_large), not refused here.
+    upload_max_bytes: int = 20 * 1024 * 1024  # spec: 413 above 20 MB
+
+    # Ceiling on the INLINE prompt (system + history + message, calibrated
+    # tokens), independent of the deployment's budget (env:
+    # LLM_INLINE_MAX_PROMPT_TOKENS). Above it, a deployment with lookup
+    # tools gets skeleton + tools instead. Prod 2026-12: a 245k budget let a
+    # story canvas inline at 47.5k est. tokens (53k prompt tokens, 27 s)
+    # while the same doc as skeleton ran ~12-16k per call. 24k = 1.5× a
+    # skeleton call: bigger inline prompts cost more than skeleton plus a
+    # lookup round. 0 = no ceiling. No effect without tools.
+    llm_inline_max_prompt_tokens: int = 24_000
+
     # Chat history (multi-turn context). Prior user/assistant turns are
     # replayed to the LLM with per-diff status so follow-ups ("do it for all
     # such elements") resolve. Bounded by pairs and tokens; oldest pairs are
@@ -157,6 +173,12 @@ class Settings(BaseSettings):
     # a single GLOBAL pool across all anonymous users, and the real free-tier
     # ceiling is requests/min + requests/day (Google free ≈ 10-15 RPM), not
     # tokens — see anon_requests_per_minute.
+    # Shadow credits (deployments.yaml `shadow_pricing`): free-model calls are
+    # always logged with their shadow cost. False = tracking only, quotas see
+    # the real cost ($0). True = shadow credits count against monthly credit
+    # quotas like paid ones. Careful: the anonymous pool is one GLOBAL pool.
+    shadow_credits_enforce: bool = False
+
     anon_monthly_credit_limit: int = 10_000
     anon_per_minute_token_limit: int = 150_000
     anon_requests_per_minute: int = 10

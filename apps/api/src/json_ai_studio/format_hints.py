@@ -50,6 +50,60 @@ BUILTIN_FORMATS: tuple[dict[str, Any], ...] = (
             "ScriptBytecode (an array of expressions, $type EX_...).",
         ],
     },
+    {
+        # Prod 2026-12: "close the loop" on a GeoJSON polygon logged diffs=2
+        # while the explanation described one appended coordinate. A "move"
+        # of the first position to the end rotates the ring (add + delete)
+        # instead of closing it.
+        # Template notes (geojson-feature-collection) say rings are closed;
+        # these add HOW to close one with a diff.
+        "id": "geojson-ring-edits",
+        "title": "GeoJSON ring edits",
+        "signature": ["/type", "/features/*/geometry"],
+        "notes": [
+            "A Polygon ring needs at least 4 positions, the last equal to the "
+            "first.",
+            "To close a ring, ADD one copy of its first position at the end "
+            '(path ".../coordinates/<ring>/-", new_value = the first position '
+            "copied exactly) — once. Never use a move for this: it removes "
+            "the first position and leaves the ring open.",
+        ],
+    },
+    {
+        # Prod 2026-12-01..07: a user's story-canvas export would not import
+        # after accepted edits; the model refused ("cannot diagnose external
+        # tools") twice. The doc's own text states its limits (e.g. choice
+        # labels "under 80 characters"), which is what edits broke.
+        "id": "story-canvas-export",
+        "title": "Story canvas export (interactive story / branching-chat tool)",
+        "signature": [
+            "/exportVersion",
+            "/sourceCanvasOid",
+            "/canvas",
+            "/nodes",
+            "/connections",
+            "/metadataSet",
+        ],
+        "notes": [
+            "Top-level export metadata (exportVersion, exportedAt, "
+            "sourceContentOid, sourceCanvasOid, bucketRegion) is written by "
+            "the exporting tool; never change it — an importer uses it to "
+            "identify and validate the file.",
+            "nodes are the story steps; connections link nodes and must point "
+            "at node ids that exist in nodes (a dangling or duplicated "
+            "connection can make the import fail). metadataSet is keyed by "
+            "id; an id that refers to a node or connection must exist there.",
+            "metadataSet entries carry the player-facing options (e.g. "
+            "initialChoices, directions). Limits on them are stated in the "
+            "document's own text (prompts, instructions, descriptions — "
+            "e.g. 'under 80 characters', 'exactly 3 choices'): treat those as "
+            "the format's rules and check every entry against them.",
+            "Keep each entry's existing shape: same keys and value types as "
+            "its siblings; do not add keys the other entries do not have.",
+            "Values are plain text or HTML strings; HTML in them must stay "
+            "well-formed (closed tags, quoted attributes).",
+        ],
+    },
 )
 
 

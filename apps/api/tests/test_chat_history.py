@@ -69,11 +69,15 @@ class FakeLLM:
         if _kw.get("planner"):  # ADR-0025: prompt comes from the turn planner
             msgs = _kw["planner"](SimpleNamespace(name="fake"), "fake/m").messages
             system_prompt, history = msgs[0]["content"], msgs[1:-1]
+            sent = msgs[-1]["content"]
+        else:
+            sent = message
         self.calls.append(
             {
                 "system": system_prompt,
                 "history": list(history or []),
                 "message": message,
+                "sent": sent,  # user message as the model saw it
             }
         )
         reply = self.replies.pop(0)
@@ -304,6 +308,64 @@ class TestHistoryReplay:
         ]
         # old_value carries the change's condition ("100 -> 10")
         assert [d["old_value"] for d in replay["diffs"]] == [25, 100]
+
+    def test_short_replies_answer_the_models_question(self, client, llm):
+        """Prod 2026-12 (story canvas): the model asked which tool the import
+        failed in; "Game engine or visual novel tool" and then "STORY ENGINE
+        LIVE" were treated as new instructions (the second one got 7 new
+        story choices). Short replies must reach the model as answers."""
+        sid = client.post("/api/sessions", json={"name": "t"}).json()["id"]
+        doc = {"exportVersion": 2, "canvas": {"title": "Night"}, "nodes": []}
+        client.post(
+            "/api/json/upload",
+            files={"json_body": (None, json.dumps(doc)), "session_id": (None, sid)},
+        )
+        llm.replies = [
+            {
+                "diffs": [],
+                "explanation": "I cannot diagnose external tools. Which tool "
+                "are you importing this file into?",
+            },
+            {
+                "diffs": [],
+                "question": {
+                    "text": "What is the name of that tool?",
+                    "options": ["Ren'Py", "Twine"],
+                },
+                "explanation": "I need the tool's name to check its format.",
+            },
+            {"diffs": [], "explanation": "Checked the export."},
+            {"diffs": [], "explanation": "ok"},
+        ]
+        chat(client, sid, "i dont understanmd why i cant import this files")
+        chat(client, sid, "Game engine or visual novel tool")
+        chat(client, sid, "STORY ENGINE LIVE")
+
+        second, third = llm.calls[1], llm.calls[2]
+        assert "H7. ANSWERS TO YOUR QUESTION" in second["system"]
+        assert second["sent"].startswith("Game engine or visual novel tool")
+        assert "Which tool are you importing this file into?" in second["sent"]
+        assert "continue THAT task" in second["sent"]
+        assert third["sent"].startswith("STORY ENGINE LIVE")
+        assert "What is the name of that tool?" in third["sent"]
+        assert "Ren'Py / Twine" in third["sent"]
+        # Replay frames the earlier answer the same way; stored text is raw.
+        assert "Which tool are you importing" in third["history"][2]["content"]
+        stored = [t["content"] for t in get_history(client, sid) if t["role"] == "user"]
+        assert stored[1:] == ["Game engine or visual novel tool", "STORY ENGINE LIVE"]
+
+        # A long new instruction after a question is not framed.
+        long_msg = "Please add a new node called Epilogue with three choices " * 2
+        chat(client, sid, long_msg)
+        assert llm.calls[3]["sent"] == long_msg
+
+    def test_short_message_without_question_is_not_framed(self):
+        hist = [
+            {"role": "user", "content": "set x"},
+            {"role": "assistant", "content": json.dumps({"explanation": "Done."})},
+        ]
+        assert history.frame_reply(hist, "undo that") == "undo that"
+        assert history.asked_question("not json") is None
 
     def test_status_change_after_turn_reflected_next_call(
         self, client, session_id, llm
@@ -711,3 +773,131 @@ class TestUnexpectedErrorDialogue:
         assert payload["explanation"] == SERVICE_BUSY_MESSAGE
         assert "boom" not in payload["explanation"]
         assert "RuntimeError" not in payload["explanation"]
+
+
+# ---------------------------------------------------------------------------
+# Short answers to the model's own question (prod 2026-12, rule H7)
+# ---------------------------------------------------------------------------
+
+
+def _assistant(payload: dict[str, Any]) -> dict[str, str]:
+    return {"role": "assistant", "content": json.dumps(payload)}
+
+
+class TestAnswerFraming:
+    def test_question_field_with_options_is_quoted(self):
+        hist = [
+            {"role": "user", "content": "fix the import"},
+            _assistant(
+                {
+                    "diffs": [],
+                    "question": {"text": "Which tool?", "options": ["Twine", "Ink"]},
+                    "explanation": "Need the tool.",
+                }
+            ),
+        ]
+        framed = history.frame_reply(hist, "Twine")
+        assert framed.startswith("Twine\n\n")
+        assert '"Which tool? (options: Twine / Ink)"' in framed
+
+    def test_last_question_sentence_of_explanation_is_used(self):
+        content = json.dumps(
+            {"explanation": "Checked limits. Is it Twine? Or which engine is it?"}
+        )
+        assert history.asked_question(content) == "Or which engine is it?"
+
+    def test_question_mark_inside_sentence_is_not_a_question(self):
+        content = json.dumps({"explanation": "Set url to /a?b=1 as asked."})
+        assert history.asked_question(content) is None
+
+    def test_question_text_is_capped(self):
+        content = json.dumps({"question": {"text": "x" * 1000 + "?"}})
+        assert len(history.asked_question(content)) == 300
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            "please rename every node title to title case and add a summary",
+            "x" * 81,
+            "   ",
+        ],
+    )
+    def test_long_or_empty_replies_are_not_framed(self, reply):
+        hist = [_assistant({"explanation": "Which tool?"})]
+        assert history.frame_reply(hist, reply) == reply
+
+    def test_needs_assistant_turn_last(self):
+        hist = [{"role": "user", "content": "Which tool?"}]
+        assert history.frame_reply(hist, "Twine") == "Twine"
+        assert history.frame_reply([], "Twine") == "Twine"
+
+    def test_non_dict_or_bad_json_payloads(self):
+        assert history.asked_question(json.dumps(["Which?"])) is None
+        assert history.asked_question(json.dumps({"question": "Which?"})) is None
+        assert history.asked_question(None) is None  # type: ignore[arg-type]
+
+    def test_replay_frames_only_replies_that_follow_a_question(self):
+        session: dict[str, Any] = {"id": "s", "conversation_history": []}
+        history.append_turns(
+            session,
+            history.make_turn("user", "set x"),
+            history.make_turn("assistant", "Set x. Which tool imports it?"),
+            history.make_turn("user", "Twine"),
+            history.make_turn("assistant", "Checked."),
+            history.make_turn("user", "ok"),
+            history.make_turn("assistant", "Done."),
+        )
+        users = [
+            m["content"]
+            for m in history.build_history_messages(session)
+            if m["role"] == "user"
+        ]
+        assert users[0] == "set x"
+        assert users[1].startswith("Twine\n\n") and "Which tool imports it?" in users[1]
+        assert users[2] == "ok"  # previous turn asked nothing
+
+    def test_h7_only_with_history(self):
+        from src.json_ai_studio.prompting import build_system_prompt
+
+        assert "H7. ANSWERS" not in build_system_prompt({"a": 1}, mode="inline")
+        assert "H7. ANSWERS" in build_system_prompt(
+            {"a": 1}, has_history=True, mode="inline"
+        )
+
+
+def test_answer_breaking_a_stated_limit_gets_a_warning(client, llm):
+    """Live 2026-12-07: asked to fix an over-long choice, nemotron split it
+    into extra choices, breaking the doc's own 'Offer the player 3 choices'."""
+    sid = client.post("/api/sessions", json={"name": "t"}).json()["id"]
+    doc = {
+        "metadataSet": {
+            "n1": {
+                "directions": "Offer the player 3 choices.",
+                "initialChoices": ["a", "b", "c"],
+            }
+        }
+    }
+    client.post(
+        "/api/json/upload",
+        files={"json_body": (None, json.dumps(doc)), "session_id": (None, sid)},
+    )
+    llm.replies = [
+        {
+            "diffs": [
+                {
+                    "path": "/metadataSet/n1/initialChoices/-",
+                    "operation": "add",
+                    "old_value": None,
+                    "new_value": "d",
+                }
+            ],
+            "explanation": "Added choice d.",
+        }
+    ]
+    done = complete_of(chat(client, sid, "add choice d"))
+    assert "Added choice d." in done["explanation"]
+    assert (
+        "Warning: this change breaks a rule stated in the document"
+        in done["explanation"]
+    )
+    assert "Offer the player 3 choices" in done["explanation"]

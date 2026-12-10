@@ -12,6 +12,8 @@ import { formatDuration, type TurnProgress } from '@/lib/progress';
 import JobProposalCard from '@/components/JobProposalCard';
 import JobPanel from '@/components/JobPanel';
 import { isActivePhase } from '@/lib/reviewJob';
+import { describeUsage } from '@/lib/usage';
+import type { TurnUsage } from '@/lib/api';
 
 // JSON-agnostic fallbacks — shown when no sample-specific prompts are wired
 // in (e.g. user's own upload or a restored session), so they must make sense
@@ -193,6 +195,17 @@ export default function ChatPanel({ onGoToUpload, onNewJson, suggestions }: {
     setStarterPrompts(peekStarterPrompts());
   }, []);
 
+  // Post-upload nudge: a built-in sample (landing "Try it on sample JSON",
+  // /studio?sample=…) was loaded — prod 2026-12 showed most of those
+  // sessions never sent a message. Pre-fill the first suggested edit so
+  // one press of Send runs it.
+  useEffect(() => {
+    if (suggestions?.length && state.conversationHistory.length === 0) {
+      setInput((prev) => prev || suggestions[0]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [suggestions]);
+
   // Scroll ONLY the messages list. scrollIntoView also scrolls ancestor
   // containers (overflow-hidden boxes scroll programmatically), which pushed
   // the Chat/Upload tab bar out of view once the history grew.
@@ -286,11 +299,22 @@ export default function ChatPanel({ onGoToUpload, onNewJson, suggestions }: {
 
           {state.conversationHistory.length === 0 && hasJson && (
              <div className="text-center text-muted-foreground mt-8">
-              <p className="text-sm mb-3">
-                {starterPrompts.length > 0
-                  ? 'Try one of these to get started'
-                  : 'Send a message to start editing your JSON'}
-              </p>
+              {suggestions?.length ? (
+                <div className="mb-3" data-testid="sample-nudge">
+                  <p className="text-sm font-medium text-gray-800">
+                    Sample loaded — now ask the AI to change it
+                  </p>
+                  <p className="text-xs mt-1">
+                    Pick an edit below, or press Send to run the one already typed in the box.
+                  </p>
+                </div>
+              ) : (
+                <p className="text-sm mb-3">
+                  {starterPrompts.length > 0
+                    ? 'Try one of these to get started'
+                    : 'Send a message to start editing your JSON'}
+                </p>
+              )}
               <div className="flex flex-wrap justify-center gap-2">
                 {(suggestions?.length
                   ? suggestions
@@ -323,6 +347,7 @@ export default function ChatPanel({ onGoToUpload, onNewJson, suggestions }: {
              <div key={msg.id || i} className="flex items-center gap-1.5 px-1 text-[11px] text-gray-500" data-testid="job-batch-line">
               <CheckCircle2 className="w-3 h-3 shrink-0 text-green-600" />
               <span>{msg.content}</span>
+              {msg.usage && <UsageLine usage={msg.usage} inline />}
              </div>
           ) : (
              <div key={msg.id || i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
@@ -388,6 +413,7 @@ export default function ChatPanel({ onGoToUpload, onNewJson, suggestions }: {
                     />
                   )
                 )}
+                {msg.role === 'assistant' && msg.usage && <UsageLine usage={msg.usage} />}
                 {msg.role === 'assistant' && msg.question?.text && (
                   <div className="mt-2 space-y-1.5">
                     {!msg.content.includes(msg.question.text) && (
@@ -474,4 +500,20 @@ export default function ChatPanel({ onGoToUpload, onNewJson, suggestions }: {
          </form>
        </div>
      );
+}
+
+/** Per-message cost: real credits for paid models, a marked estimate
+ *  (shadow price) for free ones. Hover for the token breakdown. */
+function UsageLine({ usage, inline = false }: { usage: TurnUsage; inline?: boolean }) {
+  const { label, title, estimated } = describeUsage(usage);
+  return (
+    <span
+      className={`${inline ? 'ml-1' : 'mt-1.5 block'} text-[10px] text-gray-400 tabular-nums whitespace-normal`}
+      title={title}
+      data-testid="turn-usage"
+    >
+      {label}
+      {estimated && <span className="ml-1 rounded border border-gray-200 px-1">free model · est.</span>}
+    </span>
+  );
 }
