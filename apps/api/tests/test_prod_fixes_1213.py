@@ -99,3 +99,130 @@ def test_chat_follow_up_modify_them_deletes(client, llm):
     assert len(rules) == 6 and "" not in rules
     assert rules[5] == DOC["lexical_rules"]["LEXICAL-DIRECTNESS-1"]["rules"][7]
     assert "content_scope_note" not in doc
+
+
+# --- 3. look things up before saying "cannot see" ----------------------------
+
+from types import SimpleNamespace  # noqa: E402
+
+from src.json_ai_studio import gateway as gw  # noqa: E402
+from src.json_ai_studio.auth import Principal  # noqa: E402
+from src.json_ai_studio.json_tools import JsonToolbox  # noqa: E402
+from src.json_ai_studio.services.chat_service import parse_sse  # noqa: E402
+from tests.test_deployment_budget import _deployment, stub_llm  # noqa: E402,F401
+
+BIG = {
+    "rules": [
+        {"id": f"NP-{i:02d}", "text": f"Rule number {i}. " * 30} for i in range(20)
+    ]
+}
+
+
+def _response(content="", calls=()):
+    tool_calls = [
+        SimpleNamespace(
+            id=f"c{i}", function=SimpleNamespace(name=n, arguments=json.dumps(a))
+        )
+        for i, (n, a) in enumerate(calls)
+    ]
+    message = SimpleNamespace(content=content, tool_calls=tool_calls or None)
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=message)],
+        usage=SimpleNamespace(prompt_tokens=100, completion_tokens=5),
+    )
+
+
+async def _run_tools(monkeypatch, script, doc=BIG, toolbox=None):
+    sent: list = []
+
+    async def fake_acompletion(**kw):
+        sent.append(list(kw["messages"]))
+        return script.pop(0)
+
+    monkeypatch.setattr(gw.litellm, "acompletion", fake_acompletion)
+    dep = _deployment(tpm=None)
+    monkeypatch.setattr(
+        gw.DeploymentRegistry, "pick_default", classmethod(lambda cls: dep)
+    )
+    principal = Principal(kind="anonymous", quota_key="q", rate_key="r")
+    events = []
+    async for text in gw.GatewayService.invoke(
+        "s", "hi", principal, "SYSTEM", toolbox=toolbox or JsonToolbox(doc)
+    ):
+        events.append(parse_sse(text))
+    return events, sent
+
+
+CANT_SEE = json.dumps(
+    {
+        "diffs": [],
+        "explanation": "I cannot see the full text of NP-07 in the skeleton; "
+        "please point out the exact keys.",
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "text,want",
+    [
+        (CANT_SEE, True),
+        (
+            json.dumps(
+                {
+                    "diffs": [],
+                    "explanation": "The earlier diffs used "
+                    "truncated … placeholders.",
+                }
+            ),
+            True,
+        ),
+        (json.dumps({"diffs": [], "explanation": "Done, nothing to change."}), False),
+        (
+            json.dumps(
+                {
+                    "diffs": [{"path": "/a", "operation": "delete"}],
+                    "explanation": "cannot see b",
+                }
+            ),
+            False,
+        ),
+        (
+            '{"diffs": [], "bulk": [{"path": "/r/*/x"}], "explanation": "skeleton"}',
+            False,
+        ),
+    ],
+)
+def test_needs_lookup(text, want):
+    assert gw.needs_lookup(text) is want
+
+
+async def test_answer_without_lookup_is_re_asked_once(monkeypatch, stub_llm):
+    final = json.dumps({"diffs": [], "explanation": "NP-07 says Rule number 7."})
+    script = [
+        _response(content=CANT_SEE),
+        _response(calls=[("search", {"query": "NP-07"})]),
+        _response(content=final),
+    ]
+    events, sent = await _run_tools(monkeypatch, script)
+    assert [p["text"] for e, p in events if e == "thinking"] == [final]
+    assert len(sent) == 3
+    assert "Call search" in sent[1][-1]["content"]
+
+
+async def test_no_nudge_after_a_tool_call_or_twice(monkeypatch, stub_llm):
+    script = [
+        _response(calls=[("search", {"query": "NP-07"})]),
+        _response(content=CANT_SEE),
+    ]
+    events, sent = await _run_tools(monkeypatch, script)
+    assert [p["text"] for e, p in events if e == "thinking"] == [CANT_SEE]
+    assert len(sent) == 2
+
+    script = [_response(content=CANT_SEE), _response(content=CANT_SEE)]
+    events, sent = await _run_tools(monkeypatch, script)
+    assert [p["text"] for e, p in events if e == "thinking"] == [CANT_SEE]
+    assert len(sent) == 2
+
+
+def test_tool_rules_say_look_first():
+    assert "LOOK BEFORE YOU SAY YOU CANNOT SEE IT" in JsonToolbox.INSTRUCTIONS

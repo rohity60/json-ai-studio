@@ -128,6 +128,7 @@ T0. Tool calls come BEFORE your final answer and are not "output": the "EXACTLY 
 T0b. search = free text inside ONE value; query = conditions on fields of the same element. Never put "field: value" pairs into search.
 T0c. search finds LITERAL text that is in the document. Never search for words describing the task ("errors", "typos", "censorship", a language name, the user's sentence) — for reviews use outline, then read.
 T0d. When the user names a part ("entries 40 to 50", "the next 20 from 38"), read exactly that range (path "/entries/40..50") and nothing else. Indexes are 0-based as in the paths; if the user counts from 1, say which indexes you used.
+T0f. LOOK BEFORE YOU SAY YOU CANNOT SEE IT — if a value you need is truncated ("…") or an id, key or word the user names is not visible in the SKELETON, call search or read FIRST, before answering, refusing or asking. Never tell the user you "cannot see the full text", ask them to "point out the exact keys", or claim earlier diffs used "…" placeholders, without having read the value in this turn.
 T0e. If a read result says the turn has no room for more, stop reading: answer for what you read and state which range was covered and where to continue.
 T1. Never guess a value you cannot see: search for it, read it, and use the exact path and old_value the tools return.
 T2. Follow references (an index or id that points elsewhere, e.g. into /Imports or /Exports) by reading the target, not by assuming.

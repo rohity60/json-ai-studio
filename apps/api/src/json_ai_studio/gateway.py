@@ -336,6 +336,49 @@ _FINAL_REASK = (
 _TOOL_MARKUP = re.compile(r"<tool_call>|<function=|<\|tool_call|\"tool_calls\"\s*:")
 
 
+# A final answer that says it cannot see / needs a value, given while tools
+# remain and none was called this turn (prod 2026-12-13, thinking off: 6 of
+# 12 turns answered from the truncated skeleton — "point out exact keys",
+# "cannot see full text" — without one search/read).
+_LOOKUP_NUDGE = (
+    "You answered without calling any tool, but your answer says you cannot "
+    "see or need a value. The document is too large to show; your tools can "
+    "read all of it. Call search (an id or word the user named) or read (the "
+    "path) NOW, then answer with the single JSON object. Do not ask the user "
+    "for values you can look up."
+)
+_CANT_SEE = re.compile(
+    r"\b(can ?not|can't|unable to|don't|do not|couldn't|could not) "
+    r"(see|view|access|read|find|locate|verify|confirm)\b"
+    r"|\bnot (visible|shown|included|available|present)\b"
+    r"|\btruncat\w*|\bfull (text|value|content)s?\b|\bskeleton\b"
+    r"|\bexact (keys?|paths?|values?|text|wording|ids?)\b|\bpoint out\b"
+    r"|\bplaceholders?\b|\bplease (provide|share|paste|specify|confirm)\b"
+    r"|\bneed (the|to see|more)\b",
+    re.IGNORECASE,
+)
+
+
+def needs_lookup(text: str | None) -> bool:
+    """An answer with no changes that says it lacks a value it could read."""
+    from .diff_utils import parse_llm_response
+
+    if not text or '"bulk"' in text:
+        return False
+    diffs, explanation = parse_llm_response(text)
+    if diffs:
+        return False
+    question = ""
+    try:
+        payload = json.loads(text)
+        q = payload.get("question") if isinstance(payload, dict) else None
+        if isinstance(q, dict):
+            question = str(q.get("text") or "")
+    except ValueError:
+        pass
+    return bool(_CANT_SEE.search(f"{explanation} {question}"))
+
+
 def looks_like_tool_markup(text: str | None) -> bool:
     """A reply that is a tool call written as text, not an answer."""
     if not text or not _TOOL_MARKUP.search(text):
@@ -1067,6 +1110,8 @@ class GatewayService:
         start_round = min(max(0, start_round), max_rounds)
         round_no = start_round
         reasked = False
+        nudged = False  # re-asked once to look up instead of guessing
+        called = start_round > 0  # a tool ran in this turn
         # One spare final round, used only to re-ask after a final reply that
         # is tool-call markup instead of the answer (_FINAL_REASK).
         for round_no in [*range(start_round, max_rounds + 1), max_rounds]:
@@ -1212,6 +1257,24 @@ class GatewayService:
             message = response.choices[0].message
             calls = list(getattr(message, "tool_calls", None) or [])
             content = message.content or ""
+            if (
+                not calls
+                and not final
+                and not called
+                and not nudged
+                and round_no + 1 < max_rounds
+                and needs_lookup(content)
+            ):
+                nudged = True
+                logger.warning(
+                    "tool loop session=%s answer claims missing values with no "
+                    "tool call; re-asking once to look up",
+                    session_id,
+                )
+                messages.append({"role": "assistant", "content": content})
+                messages.append({"role": "user", "content": _LOOKUP_NUDGE})
+                content = ""
+                continue
             if not calls or final:
                 if final and not reasked and looks_like_tool_markup(content):
                     # Live 2026-11-24 (nvidia): with tool_choice "none" the
@@ -1258,6 +1321,7 @@ class GatewayService:
                 last_round=round_no + 1 >= max_rounds,
             )
             finished: list[dict[str, Any]] = []
+            called = True
             for c in calls:
                 result = toolbox.call(c.function.name, c.function.arguments)
                 finished.append(
