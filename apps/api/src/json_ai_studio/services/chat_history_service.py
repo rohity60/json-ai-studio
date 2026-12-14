@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from difflib import SequenceMatcher
 from typing import Any, Iterable
 from uuid import uuid4
 
@@ -296,16 +297,59 @@ def frame_answer(question: str, message: str) -> str:
     )
 
 
+def question_options(assistant_content: str) -> list[str]:
+    """The ``question.options`` (UI buttons) of an assistant reply."""
+    try:
+        payload = json.loads(assistant_content)
+    except (TypeError, ValueError):
+        return []
+    q = payload.get("question") if isinstance(payload, dict) else None
+    if not isinstance(q, dict):
+        return []
+    return [o for o in q.get("options") or [] if isinstance(o, str) and o.strip()]
+
+
+def _norm(text: str) -> str:
+    return " ".join(re.sub(r"[^\w]+", " ", text.lower()).split())
+
+
+def matches_option(message: str, options: list[str]) -> bool:
+    """The reply is one of the offered options (a clicked button, or typed
+    nearly the same: case, punctuation, dashes, a leading "yes"/"ok")."""
+    msg = _norm(message)
+    if not msg:
+        return False
+    for option in options:
+        opt = _norm(option)
+        if not opt:
+            continue
+        if msg == opt:
+            return True
+        # "Yes — <option>" / "<option>, please": the option plus a few words.
+        if opt in msg and len(msg.split()) - len(opt.split()) <= 3:
+            return True
+        if SequenceMatcher(None, msg, opt).ratio() >= 0.85:
+            return True
+    return False
+
+
 def frame_reply(history: list[dict[str, str]], message: str) -> str:
     """``message`` as the model should see it this turn: framed as the
     answer when the latest replayed assistant turn asked a question and the
-    reply is short (prompt rule H7). Stored history keeps the raw text."""
-    if not history or not is_short_reply(message):
+    reply is short (prompt rule H7) or is one of its options, whatever its
+    length (prod 2026-12-13: a 10-word option button was read as a new
+    instruction). Stored history keeps the raw text."""
+    if not history:
         return message
     last = history[-1]
     if last.get("role") != "assistant":
         return message
-    question = asked_question(last.get("content", ""))
+    content = last.get("content", "")
+    if not is_short_reply(message) and not matches_option(
+        message, question_options(content)
+    ):
+        return message
+    question = asked_question(content)
     return frame_answer(question, message) if question else message
 
 

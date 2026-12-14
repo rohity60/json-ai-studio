@@ -331,3 +331,60 @@ async def test_identical_tool_call_is_not_run_twice(monkeypatch, stub_llm):
     assert json.loads(tools[2]["content"])["value"]["id"] == "NP-07"
     msgs = [p["message"] for e, p in events if e == "tool"]
     assert "Skipped a repeated search" in msgs[1]
+
+
+# --- 6. option-button replies are answers, whatever their length -------------
+
+from src.json_ai_studio.services import chat_history_service as hist  # noqa: E402
+
+OPTION = "Yes — delete every rule/entry mentioning consent in those sections"
+ASKED = {
+    "role": "assistant",
+    "content": json.dumps(
+        {
+            "diffs": [],
+            "question": {
+                "text": "Delete every consent rule in those sections?",
+                "options": [OPTION, "No, keep them"],
+            },
+            "explanation": "Asking before deleting.",
+        }
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "reply,framed",
+    [
+        (OPTION, True),  # 10 words: over the short-reply limit
+        ("yes - delete every rule / entry mentioning consent in those sections.", True),
+        (
+            "Yes, delete every rule/entry mentioning consent in those sections please",
+            True,
+        ),
+        ("No, keep them", True),
+        (
+            "Actually rewrite the whole consent section into a single paragraph "
+            "with new examples",
+            False,
+        ),
+    ],
+)
+def test_option_reply_framed_as_answer(reply, framed):
+    out = hist.frame_reply([{"role": "user", "content": "x"}, ASKED], reply)
+    assert (out != reply) is framed
+    if framed:
+        assert "Delete every consent rule in those sections?" in out
+
+
+def test_option_match_needs_a_question():
+    plain = {
+        "role": "assistant",
+        "content": json.dumps({"diffs": [], "explanation": "Done."}),
+    }
+    assert hist.frame_reply([plain], OPTION) == OPTION
+
+
+def test_prompt_h7_covers_options():
+    p = prompting.build_system_prompt(DOC, has_history=True)
+    assert "one of the options you offered (however long)" in p
