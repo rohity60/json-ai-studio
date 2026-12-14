@@ -22,6 +22,7 @@ tags, explanation wording) stays with the caller.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -114,6 +115,62 @@ def expand_answer(
         bulk_diffs=bulk_count,
         noops=len(diffs) - len(kept),
     )
+
+
+_DELETE_VERB = re.compile(
+    r"\b(delete|deleting|remove|removing|drop|erase|get rid of|strip out)\b",
+    re.IGNORECASE,
+)
+_BLANK_WORDS = re.compile(
+    r"\b(blank|empty|clear|wipe the text|empty string)\b|\"\"|''", re.IGNORECASE
+)
+
+
+def _mentions_key(key: str, text: str) -> bool:
+    low = text.lower()
+    k = key.lower()
+    return k in low or k.replace("_", " ") in low or k.replace("-", " ") in low
+
+
+def blanks_to_deletes(
+    diffs: list[Diff], doc: Any, requests: list[str]
+) -> tuple[list[Diff], int]:
+    """A modify to "" of a value the user asked to DELETE → a delete.
+
+    Prod 2026-12-13: asked to "Delete LEXICAL-DIRECTNESS-1 Rules 6–7 &
+    content_scope_note", the model refused (old_value not visible), then on
+    "Then modify them" set them to "" — empty list items and an empty key
+    left behind. `requests` is the user's message (plus the previous one
+    when this one is a short follow-up). Converted only when a request says
+    delete/remove and none says blank/empty/clear: list items always, an
+    object key only when the request names it."""
+    text = " ".join(r for r in requests if r)
+    if not _DELETE_VERB.search(text) or _BLANK_WORDS.search(text):
+        return diffs, 0
+    out: list[Diff] = []
+    converted = 0
+    for d in diffs:
+        path = d.get("path")
+        if d.get("operation") == "modify" and d.get("new_value") == "" and path:
+            parent_path, _, last = str(path).rpartition("/")
+            parent = value_at(doc, parent_path) if parent_path else doc
+            current = value_at(doc, path)
+            key = last.replace("~1", "/").replace("~0", "~")
+            if current not in (MISSING, "") and (
+                isinstance(parent, list)
+                or (isinstance(parent, dict) and _mentions_key(key, text))
+            ):
+                d = {
+                    "path": path,
+                    "operation": "delete",
+                    "old_value": None,
+                    "new_value": None,
+                }
+                converted += 1
+        out.append(d)
+    if converted:
+        logger.info("blank modifies turned into deletes count=%d", converted)
+    return out, converted
 
 
 # ---------------------------------------------------------------------------
