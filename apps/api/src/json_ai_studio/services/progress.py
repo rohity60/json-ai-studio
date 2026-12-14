@@ -184,6 +184,8 @@ def describe_tool_call(
     result = result if isinstance(result, dict) else {}
     if "error" in result:
         return f"Lookup ({name}) could not run: {_term(result['error'])}"
+    if "same_as_round" in result:
+        return f"Skipped a repeated {name} (same as step {result['same_as_round']})"
 
     if name == "search":
         term = _term(args.get("query"))

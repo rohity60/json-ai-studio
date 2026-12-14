@@ -106,6 +106,32 @@ def _resolve(doc: Any, parts: list[str]) -> Any:
     return current
 
 
+def _child_paths(path: str, value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [f"{path}/{i}" for i in range(len(value))]
+    if isinstance(value, dict):
+        return [f"{path}/{_esc(str(k))}" for k in value]
+    return []
+
+
+def _paging_hint(path: str, value: Any) -> str:
+    """How to get the rest of a value cut at the result cap."""
+    if isinstance(value, list) and value:
+        return (
+            f"CUT at the result limit — NOT the whole value. Read its items in "
+            f'one call: read(path "{path}/0..{len(value) - 1}"), or single '
+            f'items "{path}/<index>". Do not read it again whole.'
+        )
+    if isinstance(value, dict) and value:
+        keys = [f"{path}/{_esc(str(k))}" for k in list(value)[:8]]
+        return (
+            "CUT at the result limit — NOT the whole value. Read its keys in "
+            f"one call: read(paths {json.dumps(keys, ensure_ascii=False)}"
+            f"{' …' if len(value) > 8 else ''}). Do not read it again whole."
+        )
+    return "too large to return whole: read a deeper path, or search within it (path_prefix)"
+
+
 def _int(value: Any, default: int, lo: int, hi: int) -> int:
     try:
         n = int(value)
@@ -326,7 +352,9 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
         paths = self._batch_paths(args)
         if paths is not None:
             return self._read_many(paths)
-        path = str(args.get("path", "") or "")
+        return self._read_one(str(args.get("path", "") or ""), args, split=True)
+
+    def _read_one(self, path: str, args: dict[str, Any], split: bool) -> dict[str, Any]:
         value = _resolve(self.doc, _parts(path))
         text = json.dumps(value, ensure_ascii=False, default=str)
         budget = self.result_max_chars - 200
@@ -337,11 +365,26 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
             return self._read_text(path, value, args, budget - 300)
         if len(text) <= budget:
             out["value"] = value
-        else:
-            out["value_truncated"] = text[:budget] + ELLIPSIS
-            out["hint"] = (
-                "too large to return whole: read a deeper path, or search within it (path_prefix)"
+            return out
+        children = _child_paths(path, value)
+        if split and children:
+            # Prod 2026-12-13: read /scene_execution_pipeline/steps came back
+            # cut at 4000 chars and the model re-read steps/6..10. Serve it as
+            # a batch read of its elements instead: as many as this round's
+            # room allows, with next_paths for the rest.
+            many = self._read_many(children[:_MAX_BATCH_PATHS], reserve=300)
+            many = {"path": path, "type": _type(value), **many}
+            many["note"] = (
+                f"{path or '/'} is too large for one result "
+                f"({len(text):,} chars); its {len(children):,} "
+                f"{'items' if isinstance(value, list) else 'keys'} are returned "
+                "one by one in results."
             )
+            if len(children) > _MAX_BATCH_PATHS:
+                many["more_children"] = len(children) - _MAX_BATCH_PATHS
+            return many
+        out["value_truncated"] = text[:budget] + ELLIPSIS
+        out["hint"] = _paging_hint(path, value)
         return out
 
     def _batch_paths(self, args: dict[str, Any]) -> list[str] | None:
@@ -380,10 +423,14 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
                 )
         return out
 
-    def _read_many(self, paths: list[str]) -> dict[str, Any]:
+    def _read_many(self, paths: list[str], reserve: int = 0) -> dict[str, Any]:
         """As many of `paths`, in order, as fit the batch room — the number
-        depends on each value's real size and on the deployment's limits."""
-        room = self.batch_room - 400  # envelope: counts, next_paths, hint
+        depends on each value's real size and on the deployment's limits.
+        `reserve`: chars the caller adds to the envelope."""
+        # Envelope: counts, hint, and up to 20 next_paths (long pointers add
+        # up: 20 × "/scene_execution_pipeline/steps/12").
+        envelope = 400 + sum(len(p) + 4 for p in paths[:20]) + reserve
+        room = self.batch_room - envelope
         results: list[dict[str, Any]] = []
         used = 0
         done = 0
@@ -400,8 +447,11 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
                 if results:
                     break
                 # Even one value is too large: page / truncate it as a
-                # single read would.
-                entry = self.read({"path": path})
+                # single read would (never split again inside a batch).
+                try:
+                    entry = self._read_one(path, {"path": path}, split=False)
+                except ToolError as exc:
+                    entry = {"path": path, "error": str(exc)}
                 size = len(json.dumps(entry, ensure_ascii=False, default=str))
             results.append(entry)
             used += size

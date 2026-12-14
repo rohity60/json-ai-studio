@@ -278,3 +278,56 @@ def test_chat_never_shows_json_fragment(client, llm, monkeypatch):
     monkeypatch.setattr(GatewayService, "invoke", staticmethod(invoke))
     done = complete_of(chat(client, sid, "check NP-07"))
     assert done["explanation"] == "I verified … all rules."
+
+
+# --- 5. tool-loop cost: split big reads, dedupe repeated calls ---------------
+
+PIPE = {
+    "scene_execution_pipeline": {
+        "steps": [
+            {"step": i, "do": f"Step {i}: " + "render the scene carefully. " * 20}
+            for i in range(14)
+        ]
+    }
+}
+
+
+def test_big_single_read_uses_batch_room_not_a_4000_char_cut():
+    tb = JsonToolbox(PIPE)
+    tb.set_batch_room(40_000)
+    text = tb.call("read", {"path": "/scene_execution_pipeline/steps"})
+    r = json.loads(text)
+    assert len(text) > 4000  # the round's room, not result_max_chars
+    assert r["returned"] == r["requested"] == 14 and "remaining" not in r
+    assert [x["value"]["step"] for x in r["results"]] == list(range(14))
+
+
+def test_big_single_read_pages_when_room_is_small():
+    tb = JsonToolbox(PIPE, result_max_chars=1500)
+    tb.set_batch_room(3500)
+    text = tb.call("read", {"path": "/scene_execution_pipeline/steps"})
+    r = json.loads(text)  # whole JSON: never cut by the result cap
+    assert len(text) <= 3500
+    assert 0 < r["returned"] < 14 and r["next_paths"][0].endswith(f"/{r['returned']}")
+
+
+async def test_identical_tool_call_is_not_run_twice(monkeypatch, stub_llm):
+    final = json.dumps({"diffs": [], "explanation": "NP-07 found."})
+    script = [
+        _response(calls=[("search", {"query": "NP-07", "scope": "values"})]),
+        _response(
+            calls=[
+                ("search", {"scope": "values", "query": "NP-07"}),
+                ("read", {"path": "/rules/7"}),
+            ]
+        ),
+        _response(content=final),
+    ]
+    events, sent = await _run_tools(monkeypatch, script)
+    tools = [m for m in sent[2] if m.get("role") == "tool"]
+    assert len(tools) == 3
+    second = json.loads(tools[1]["content"])
+    assert second["same_as_round"] == 1 and "Do not repeat" in second["note"]
+    assert json.loads(tools[2]["content"])["value"]["id"] == "NP-07"
+    msgs = [p["message"] for e, p in events if e == "tool"]
+    assert "Skipped a repeated search" in msgs[1]

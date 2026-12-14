@@ -359,6 +359,16 @@ _CANT_SEE = re.compile(
 )
 
 
+def _call_key(name: str, arguments: Any) -> str:
+    """One tool call, normalised (argument order / spacing ignored)."""
+    try:
+        args = json.loads(arguments) if isinstance(arguments, str) else arguments
+        canon = json.dumps(args or {}, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        canon = str(arguments)
+    return f"{name}:{canon}"
+
+
 def needs_lookup(text: str | None) -> bool:
     """An answer with no changes that says it lacks a value it could read."""
     from .diff_utils import parse_llm_response
@@ -1111,6 +1121,7 @@ class GatewayService:
         round_no = start_round
         reasked = False
         nudged = False  # re-asked once to look up instead of guessing
+        seen_calls: dict[str, int] = {}  # tool call → round it first ran in
         called = start_round > 0  # a tool ran in this turn
         # One spare final round, used only to re-ask after a final reply that
         # is tool-call markup instead of the answer (_FINAL_REASK).
@@ -1323,7 +1334,32 @@ class GatewayService:
             finished: list[dict[str, Any]] = []
             called = True
             for c in calls:
-                result = toolbox.call(c.function.name, c.function.arguments)
+                # Same call again in this turn (prod 2026-12-13: identical
+                # `search NP-07` in rounds 1 and 2): a short note, not the
+                # payload a second time.
+                key = _call_key(c.function.name, c.function.arguments)
+                if key in seen_calls:
+                    first = seen_calls[key]
+                    toolbox.last_result = {"same_as_round": first}
+                    result = json.dumps(
+                        {
+                            "same_as_round": first,
+                            "note": f"Identical to your {c.function.name} call "
+                            f"in round {first}: its result is above. Do not "
+                            "repeat a call; use that result, or read a "
+                            "different path / offset.",
+                        }
+                    )
+                    logger.info(
+                        "tool call deduped session=%s round=%d name=%s first_round=%d",
+                        session_id,
+                        round_no + 1,
+                        c.function.name,
+                        first,
+                    )
+                else:
+                    seen_calls[key] = round_no + 1
+                    result = toolbox.call(c.function.name, c.function.arguments)
                 finished.append(
                     {
                         "id": c.id,
