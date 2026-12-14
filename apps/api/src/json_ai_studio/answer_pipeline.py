@@ -9,8 +9,9 @@ the same two steps:
    plain diffs with ``*`` (routed to bulk), bulk ops; then drop no-op
    modifies. Wire format afterwards: add / modify / delete only.
 2. ``apply_guarded`` — apply (``DiffUtils.apply_all_verbose``: index
-   repair, ``$from`` copies, missing parents, held deletes), then check the
-   RESULT with the stamp guard and the example-value guard (``guards.py``).
+   repair, ``$from`` copies, missing parents, held deletes), hold diffs
+   that remove or weaken adult-content safeguards (``safety_guard.py``, no
+   override), then check the RESULT with the stamp guard and the example-value guard (``guards.py``).
    Diffs touching a flagged array are held back, the rest re-apply; the
    caller gets the note and a question to show.
 
@@ -24,7 +25,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import guards
+from . import guards, safety_guard
 from .bulk_edits import expand_all, split_wildcard_diffs
 from .diff_utils import DiffApplyError, DiffUtils, _split_path
 from .move_edits import expand_moves
@@ -130,6 +131,10 @@ class Applied:
     note: str | None = None
     question: dict[str, Any] | None = None
     held: list[Diff] = field(default_factory=list)
+    # Safety guard (adult-content safeguards removed / weakened): held, never
+    # applied, no question and no override — callers show the note and go on.
+    safety_note: str | None = None
+    safety_held: list[Diff] = field(default_factory=list)
 
 
 def apply_guarded(
@@ -145,6 +150,13 @@ def apply_guarded(
     the example's values for every …").
     """
     merged, applied, failed = DiffUtils.apply_all_verbose(diffs, doc)
+    # Safety guard first: diffs that delete / blank / weaken an age, consent,
+    # sexual-violence or content-policy safeguard are never applied.
+    safety = safety_guard.check(diffs, doc, merged)
+    if safety.held:
+        held_ids = {id(d) for d in safety.held}
+        diffs = [d for d in diffs if id(d) not in held_ids]
+        merged, applied, failed = DiffUtils.apply_all_verbose(diffs, doc)
     note = question = None
     arrays: list[str] = []
     # Stamp guard: distinct records must not all become one copy (the model
@@ -176,9 +188,17 @@ def apply_guarded(
             summary = ", ".join(f"{h['path']}/{h['field']} x{h['count']}" for h in hits)
             logger.warning("example-value guard: %s", summary)
     if note is None:
-        return Applied(merged, applied, failed)
+        return Applied(
+            merged,
+            applied,
+            failed,
+            safety_note=safety.note,
+            safety_held=safety.held,
+        )
     held = [d for d in diffs if guards.touches(d.get("path"), arrays)]
     keep = [d for d in diffs if not guards.touches(d.get("path"), arrays)]
     logger.warning("guard held %d diff(s) on %s", len(held), arrays)
     merged, applied, failed = DiffUtils.apply_all_verbose(keep, doc)
-    return Applied(merged, applied, failed, note, question, held)
+    return Applied(
+        merged, applied, failed, note, question, held, safety.note, safety.held
+    )

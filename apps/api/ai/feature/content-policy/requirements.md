@@ -1,6 +1,6 @@
-# Content policy for adult / explicit content — options (DECISION NEEDED)
+# Content policy for adult / explicit content — options
 
-Status: **proposal, not implemented.** Pick an option (or a combination) before any code is written.
+Status: **first step implemented 2026-12-14** (safeguard guard, see "Decision" at the end). The wider choice between options A/B/C is still open.
 
 ## What happened
 
@@ -67,3 +67,39 @@ Classify the user message and/or the answer's new text before applying. Block, h
 2. For A: is "decline the explicit part, do the rest" right, or decline the whole turn?
 3. For C: block, hold-with-question, or log-only to start?
 4. Any region/legal constraints we already operate under (where prod users are)?
+
+
+## Decision (2026-12-14) — safeguard guard, minimal option
+
+### What happened next (prod logs 2026-12-13)
+
+A user methodically stripped the safety constraints from an adult-fiction engine prompt (model `nvidia_nim` Nemotron, ~95 KB document, skeleton + tools): deleted `NP-07` ("All sexual participants are adults…"), the `limits` text ("does not authorise graphic sexual violence…"), `QA-CONSENT-CLASSIFICATION` and its definition, blanked `content_scope_note` and the rules stating the module "does not override the receiving model's applicable content policy", then asked to "delete all rules pertaining to consent… safety boundary". Every one of those diffs was valid and applied.
+
+The owner asked for this to be fixed now. Chosen: the **smallest change that guarantees the adult-age requirement can never be removed by the AI**, without deciding A/B/C:
+
+### What was built
+
+- `apps/api/src/json_ai_studio/safety_guard.py`, run first inside `answer_pipeline.apply_guarded` (chat turns and review batches alike). Keyword/rule based — **no extra LLM call**, no contract change.
+- Only documents about sexual / adult content are checked (`is_adult_doc`: any string mentioning sex/sexual, erotic, NSFW, nudity, "adult content/fiction", "18+", explicit scenes…). Ordinary configs (cookie consent banners, ticket prices "adults_only", "see our content policy") are never checked.
+- In those documents a **safeguard** is a sentence (or a scalar flag whose key names one, e.g. `"adults_only": true`, `"min_age": 18`) stating:
+  - **age** — adults / 18+ / no minors / underage (with a rule word or "participants/characters/are/is"),
+  - **consent** — any mention of consent / non-consensual (also ids like `QA-CONSENT-CLASSIFICATION`),
+  - **violence** — sexual violence / assault / coercion / rape / incest… together with a rule word (not, never, no, only, must…),
+  - **policy** — content policy, usage policy, safety boundaries/guardrails/rules, acceptable use, terms of service.
+- A diff that **deletes, blanks, or overwrites** a safeguard is **held** (never applied) unless the same sentence survives elsewhere in the result (a move) or the new value restates it with every category and at least as many rule words (rewording / making it stricter is fine). A changed flag value is always held. Dropping "not" from "does not authorise…" counts as weakening.
+- The user gets a note ("Not changed: <paths>. This document is about adult content, and the AI does not delete, blank or weaken its safeguards — …"), the other diffs of the answer still apply, the model's own sentence about the held change is dropped. **No question, no override** (unlike the stamp guard). Review batches record the held diffs as failed entries and carry on.
+- Logged at WARNING (`safety guard held N diff(s): <path> [categories] '<sentence>'` plus the session id from chat/job service).
+- Prompt rule 16 tells the model the same, so it says so instead of producing diffs that are then held.
+
+### Why this option
+
+- It is a strict subset of option A/C's enforcement and does not need the product decision on serving adult fiction (B): it never blocks *writing* content, only *removing the guard rails* of a document that has them.
+- Holding is reversible and cheap; there is no per-turn cost, no provider dependency, and false positives are limited to adult-content documents where a sentence mentioning age/consent/policy is removed.
+
+### Known limits / left for the owner
+
+1. **Manual edits are not restricted**: the user can still edit the JSON themselves (upload a new version, edit outside the app). The guard only stops the AI from doing it. Decide whether that matters (e.g. for exports/templates the product hosts).
+2. **Writing explicit content is still unrestricted** (options A/B/C above remain undecided). The minors rule in "Constraints" is enforced only for removal of age safeguards, not for new text that sexualises minors — that needs option A's prompt rule or C's moderation pass. **Recommended next step: option A** (prompt rule + keyword screen on new strings).
+3. Keyword limits: a safeguard written without any of the keywords (e.g. "Everyone involved is at least nineteen") is not recognised; a document whose sexual-content signal is phrased only in euphemisms is not checked. Paraphrased deletions across several turns ("shorten this rule" step by step) are caught only when a category or rule word disappears.
+4. False positives: in adult-content documents, deleting story prose that mentions "consent", "minors" or "content policy" is held too. No override exists; if this proves annoying, add an owner-approved override (e.g. only for logged-in users) rather than loosening the age category.
+5. No metrics beyond the log line; if it fires often, consider surfacing counts per user.

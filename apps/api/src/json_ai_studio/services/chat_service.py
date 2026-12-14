@@ -327,7 +327,15 @@ async def _stream_llm(
         yield progress.applying(len(diffs))  # B-52
         result = apply_guarded(diffs, working_json, message)
         merged, applied, failed = result.merged, result.applied, result.failed
-        guard_note = result.note or ""
+        guard_note = " ".join(n for n in (result.safety_note, result.note) if n)
+        if result.safety_held:
+            logger.warning(
+                "safety guard session=%s held=%d paths=%s",
+                session_id,
+                len(result.safety_held),
+                [d.get("path") for d in result.safety_held],
+            )
+            outcome["safety_held"] = len(result.safety_held)
         if result.question:
             question = result.question  # the held diffs depend on it
             outcome["question"] = question
