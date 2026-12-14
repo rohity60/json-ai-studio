@@ -226,3 +226,55 @@ async def test_no_nudge_after_a_tool_call_or_twice(monkeypatch, stub_llm):
 
 def test_tool_rules_say_look_first():
     assert "LOOK BEFORE YOU SAY YOU CANNOT SEE IT" in JsonToolbox.INSTRUCTIONS
+
+
+# --- 4. malformed answers never leak raw JSON ---------------------------------
+
+from src.json_ai_studio.diff_utils import parse_llm_response  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "raw,diffs,explanation",
+    [
+        # Prod: {"diffs": []} closed early, explanation left outside.
+        (
+            '{"diffs": []}, "explanation": "I verified NP-07 is present."}',
+            0,
+            "I verified NP-07 is present.",
+        ),
+        ('"diffs": [], "explanation": "I verified NP-07."}', 0, "I verified NP-07."),
+        (
+            '{"diffs": [{"path": "/a", "operation": "delete"}]}, '
+            '"explanation": "Removed \\"a\\".", "question": null}',
+            1,
+            'Removed "a".',
+        ),
+        # Cut off inside the explanation.
+        (
+            '{"diffs": [], "explanation": "I verified the rules and',
+            0,
+            "I verified the rules and…",
+        ),
+        # Debris without an explanation → nothing, not the fragment.
+        ('{"diffs": []}, "bulk": []}', 0, ""),
+        # Genuine prose around JSON still passes through.
+        ('Sure. {"diffs": []} Hope that helps.', 0, "Sure.   Hope that helps."),
+    ],
+)
+def test_malformed_answer_recovers_explanation(raw, diffs, explanation):
+    got_diffs, got = parse_llm_response(raw)
+    assert len(got_diffs) == diffs
+    assert got == explanation
+    assert '"explanation"' not in got and not got.startswith(",")
+
+
+def test_chat_never_shows_json_fragment(client, llm, monkeypatch):
+    sid = _session(client)
+
+    async def invoke(*a, **kw):
+        text = '{"diffs": []}, "explanation": "I verified \\u2026 all rules."}'
+        yield "event: thinking\ndata: " + json.dumps({"text": text}) + "\n\n"
+
+    monkeypatch.setattr(GatewayService, "invoke", staticmethod(invoke))
+    done = complete_of(chat(client, sid, "check NP-07"))
+    assert done["explanation"] == "I verified … all rules."

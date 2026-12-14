@@ -1095,6 +1095,12 @@ _EMPTY_ELEM_RE = re.compile(r"([\[,])\s*,")
 # Pull the model's "explanation" string even when the surrounding JSON is
 # malformed, so a partial/garbled response never leaks raw JSON at the user.
 _EXPLANATION_RE = re.compile(r'"explanation"\s*:\s*"((?:\\.|[^"\\])*)"')
+# Same, for an answer cut off inside the explanation string.
+_EXPLANATION_OPEN_RE = re.compile(r'"explanation"\s*:\s*"((?:\\.|[^"\\])+)$')
+# Text left around a decoded object that is itself JSON debris: starts with
+# a separator / closer or a `"key":` (prod 2026-12-13 showed the user
+# ', "explanation": "I verified…' — the model closed {"diffs": []} early).
+_JSON_FRAGMENT_RE = re.compile(r'^\s*(?:[,:\]\}]|"[^"\n]{1,40}"\s*:)')
 
 
 def _repair_json(s: str) -> str:
@@ -1211,12 +1217,32 @@ def _extract_explanation(text: str) -> str:
     """Pull the model's "explanation" string out of a (possibly malformed)
     response, so a garbled diff payload never leaks raw JSON as the message."""
     m = _EXPLANATION_RE.search(text)
+    cut = False
     if not m:
-        return ""
+        m = _EXPLANATION_OPEN_RE.search(text.rstrip())
+        if not m:
+            return ""
+        cut = True
+    raw = m.group(1)
+    if cut:
+        raw = raw.rstrip("\\")  # never end on a dangling escape
     try:
-        return json.loads('"' + m.group(1) + '"')  # unescape via JSON
+        found = json.loads('"' + raw + '"')  # unescape via JSON
     except ValueError:
-        return m.group(1)
+        found = raw
+    return found.rstrip() + "…" if cut and found.strip() else found
+
+
+def _clean_surrounding(text: str) -> str:
+    """Prose around the decoded JSON, or "" / the explanation pulled out of
+    it when it is JSON debris — never raw fragments at the user."""
+    if not text:
+        return text
+    if '"explanation"' in text:
+        return _extract_explanation(text)
+    if _JSON_FRAGMENT_RE.match(text):
+        return ""
+    return text
 
 
 _ENTRY_START_RE = re.compile(r'\{\s*"(?:path|operation|op)"\s*:')
@@ -1312,7 +1338,7 @@ def parse_llm_response(text: str | None) -> tuple[list[dict[str, Any]], str]:
             return None
         diffs, explanation = coerced
         surrounding = (candidate[:start] + " " + candidate[start + end :]).strip()
-        return diffs, explanation or surrounding
+        return diffs, explanation or _clean_surrounding(surrounding)
 
     # Pass 1: decode each candidate as a whole from its first bracket. This
     # prefers the complete {"diffs":[...]} object over salvaging a single
