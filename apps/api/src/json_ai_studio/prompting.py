@@ -147,9 +147,9 @@ User: "Make every item's updatedAt equal to its createdAt."
 JSON: {"items": [{"createdAt": "2024-01-01", "updatedAt": "2024-05-02"}, "…+499 more items"]}
 Response: {"diffs": [], "bulk": [{"path": "/items/*/updatedAt", "operation": "modify", "new_value": {"$from": "createdAt"}}], "explanation": "Set each item's updatedAt to its own createdAt."}
 
-User: "Delete every file whose title mentions draft 2027."
-JSON: {"files": [{"title": "Draft 2027 - Round 1"}, {"title": "Roster 2026"}, {"title": "Draft 2027 - Round 2"}]}
-Response: {"diffs": [], "bulk": [{"path": "/files/*", "where": {"title": {"contains": "draft 2027"}}, "operation": "delete"}], "explanation": "Deleted the files whose title mentions Draft 2027."}
+User: "Remove every photo whose caption mentions the beach trip."
+JSON: {"photos": [{"caption": "Beach trip - day 1"}, {"caption": "Office party"}, {"caption": "Beach trip - day 2"}]}
+Response: {"diffs": [], "bulk": [{"path": "/photos/*", "where": {"caption": {"contains": "beach trip"}}, "operation": "delete"}], "explanation": "Removed the photos whose caption mentions the beach trip."}
 
 User: "Rename fullname to name and put avatar under images.avatar for every user; drop legacy."
 JSON: {"users": [{"fullname": "Ada Park", "avatar": "ada.png", "legacy": true}, "…+299 more items"]}

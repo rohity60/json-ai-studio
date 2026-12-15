@@ -189,3 +189,16 @@ def test_search_prefix_wildcard_with_context_and_no_match():
     assert out["matches"][0]["context"]["path"] == "/messages/2"
     with pytest.raises(ToolError, match="no path matches"):
         box.search({"query": "x", "path_prefix": "/nope/*"})
+
+
+# -- 4. Prompt bulk example off the eval/prod topic ---------------------------
+
+
+def test_bulk_delete_example_is_not_the_draft_season_case():
+    # Nemotron copied {"contains": "draft 2027"} verbatim; the prod/eval
+    # titles read "Draft Season 2027", so nothing matched.
+    from src.json_ai_studio import prompting
+
+    text = open(prompting.__file__).read()
+    assert "draft 2027" not in text.casefold()
+    assert '{"caption": {"contains": "beach trip"}}' in text
