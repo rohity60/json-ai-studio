@@ -4,6 +4,8 @@ bulk example. One section per finding."""
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from src.json_ai_studio import bulk_edits
@@ -202,3 +204,105 @@ def test_bulk_delete_example_is_not_the_draft_season_case():
     text = open(prompting.__file__).read()
     assert "draft 2027" not in text.casefold()
     assert '{"caption": {"contains": "beach trip"}}' in text
+
+
+# -- 1. Explain: same planning as chat, budget-gated --------------------------
+
+from src.json_ai_studio import gateway as gw  # noqa: E402
+from src.json_ai_studio.auth import Principal  # noqa: E402
+from src.json_ai_studio.services import deployment_budget as budget  # noqa: E402
+from src.json_ai_studio.services.explain_planner import plan_explain  # noqa: E402
+from tests.test_deployment_budget import _deployment, stub_llm  # noqa: E402,F401
+
+
+def _telegram(n=900):
+    """~235 KB export shape: long-ish messages, text string or parts."""
+    return {
+        "name": "Physics & Math batch",
+        "type": "public_channel",
+        "messages": [
+            {
+                "id": i,
+                "type": "message",
+                "date": f"2025-01-{1 + i % 28:02d}T10:00:00",
+                "from": "Teacher",
+                "text": (
+                    f"Class {11 + i % 2} lecture {i}: " + "notes and links " * 12
+                    if i % 3
+                    else [{"type": "bold", "text": f"Lecture {i}"}, " homework " * 20]
+                ),
+            }
+            for i in range(n)
+        ],
+    }
+
+
+async def _explain(monkeypatch, dep, doc):
+    monkeypatch.setattr(
+        gw.DeploymentRegistry, "pick_default", classmethod(lambda cls: dep)
+    )
+    principal = Principal(kind="anonymous", quota_key="q-explain", rate_key="r")
+    return await gw.GatewayService.explain("s", principal, doc)
+
+
+def test_small_doc_is_sent_inline_and_compact():
+    plan = plan_explain({"a": {"b": [1, 2]}}, _deployment(tpm=16_000), "fake/m")
+    assert plan.mode == "inline" and plan.note == ""
+    assert plan.messages[1]["content"].endswith('{"a":{"b":[1,2]}}')
+
+
+def test_large_doc_gets_skeleton_and_samples_within_budget():
+    doc = _telegram()
+    assert len(json.dumps(doc)) > 200_000
+    dep = _deployment(tpm=16_000)
+    plan = plan_explain(doc, dep, "fake/m")
+    assert plan.mode == "sample" and plan.samples > 0
+    user = plan.messages[1]["content"]
+    assert "SKELETON:" in user and "SAMPLE RECORDS:" in user
+    assert '"path": "/messages/0"' in user and '"path": "/messages/899"' in user
+    key = budget.budget_key(dep, "fake/m")
+    assert budget.calibrated(key, plan.raw_estimate) <= get_settings_limit(dep)
+    assert "too large to send to the AI whole" in plan.note
+    assert "sample record" in plan.note
+
+
+def get_settings_limit(dep):
+    from src.json_ai_studio.services.turn_planner import turn_budget
+    from src.json_ai_studio.settings import get_settings
+
+    return min(turn_budget(dep, "fake/m"), get_settings().llm_inline_max_prompt_tokens)
+
+
+def test_no_budget_known_falls_back_to_char_cap():
+    plan = plan_explain(_telegram(), _deployment(tpm=None), "fake/m")
+    assert plan.mode == "sample"
+    assert len(plan.messages[1]["content"]) < 120_000
+
+
+async def test_explain_sends_the_plan_and_prefixes_the_note(monkeypatch, stub_llm):
+    reserved = []
+    real = budget.try_reserve
+
+    def spy(dep, model, raw):
+        reserved.append(raw)
+        return real(dep, model, raw)
+
+    monkeypatch.setattr(budget, "try_reserve", spy)
+    text = await _explain(monkeypatch, _deployment(tpm=16_000), _telegram())
+    sent = stub_llm.calls[0]["messages"][1]["content"]
+    assert "SKELETON:" in sent and "  " not in sent[:200]
+    assert text.startswith("_This explanation is based on")
+    assert reserved, "explain must reserve deployment budget"
+
+
+async def test_explain_budget_exhausted_is_429(monkeypatch, stub_llm):
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(
+        budget, "try_reserve", lambda dep, model, raw: (None, float("inf"))
+    )
+    with pytest.raises(HTTPException) as exc:
+        await _explain(monkeypatch, _deployment(tpm=16_000), {"a": 1})
+    assert exc.value.status_code == 429
+    assert exc.value.detail["scope"] == "model"
+    assert not stub_llm.calls

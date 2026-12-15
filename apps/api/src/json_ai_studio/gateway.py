@@ -1428,7 +1428,7 @@ class GatewayService:
         with a structured detail dict (login_available, retry_after).
         """
         await llm_clients.close_retired()
-        from .prompting import EXPLAIN_TEMPLATE
+        from .services.explain_planner import plan_explain
 
         await credit_service.check(principal)
 
@@ -1437,14 +1437,20 @@ class GatewayService:
         resolved_model = f"{deployment.model_prefix}{deployment.base_model}"
         litellm_model = deployment.litellm_model(resolved_model)
 
-        system_prompt = EXPLAIN_TEMPLATE
+        # Same planning as a chat turn: compact inline when it fits, else
+        # skeleton + sampled records (prod 2026-12-14: a 235 KB doc sent
+        # pretty-printed cost 144,781 prompt tokens in one click).
+        plan = plan_explain(working_json, deployment, litellm_model)
         logger.info(
-            "explain invoke session=%s model=%s deployment=%s principal=%s working_keys=%d",
+            "explain invoke session=%s model=%s deployment=%s principal=%s "
+            "working_keys=%d mode=%s est_tokens=%d",
             session_id,
             resolved_model,
             deployment.name,
             mask_secret(principal.quota_key),
             len(working_json),
+            plan.mode,
+            plan.raw_estimate,
         )
         logger.debug(
             "explain request session=%s working_json=%s", session_id, working_json
@@ -1453,38 +1459,63 @@ class GatewayService:
         content_parts: list[str] = []
         last_chunk = None
 
-        response = await litellm.acompletion(
-            model=litellm_model,
-            base_url=deployment.base_url,
-            api_key=deployment.api_key or None,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": "Here is the JSON to explain:\n"
-                    + json.dumps(working_json, indent=2),
+        # Gate through the deployment budget like chat calls (ADR-0025).
+        holder: dict[str, Any] = {}
+        try:
+            async for _ in _acquire(
+                deployment, litellm_model, plan.raw_estimate, holder
+            ):
+                pass  # no stream to show the countdown on: just wait
+        except BudgetExhausted as e:
+            logger.warning(
+                "explain session=%s deployment=%s budget exhausted retry_after=%.1fs",
+                session_id,
+                deployment.name,
+                e.retry_after,
+            )
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": "rate_limit",
+                    "scope": "model",
+                    "message": MODEL_BUSY_MESSAGE,
+                    "retry_after": (
+                        60
+                        if math.isinf(e.retry_after)
+                        else max(1, math.ceil(e.retry_after))
+                    ),
+                    "login_available": False,
                 },
-            ],
-            stream=True,
-            timeout=120.0,
-            num_retries=0,
-            max_tokens=get_settings().llm_max_tokens,
-            stream_options={"include_usage": True},
-            **deployment.completion_params(resolved_model),
-        )
-        async for chunk in response:
-            last_chunk = chunk
-            if not getattr(chunk, "choices", None):
-                continue
-            delta = chunk.choices[0].delta
-            if isinstance(delta, dict):
-                text = delta.get("content")
-            else:
-                text = getattr(delta, "content", None)
-            if text:
-                content_parts.append(text)
+            )
+        try:
+            response = await litellm.acompletion(
+                model=litellm_model,
+                base_url=deployment.base_url,
+                api_key=deployment.api_key or None,
+                messages=plan.messages,
+                stream=True,
+                timeout=120.0,
+                num_retries=0,
+                max_tokens=get_settings().llm_max_tokens,
+                stream_options={"include_usage": True},
+                **deployment.completion_params(resolved_model),
+            )
+            async for chunk in response:
+                last_chunk = chunk
+                if not getattr(chunk, "choices", None):
+                    continue
+                delta = chunk.choices[0].delta
+                if isinstance(delta, dict):
+                    text = delta.get("content")
+                else:
+                    text = getattr(delta, "content", None)
+                if text:
+                    content_parts.append(text)
+        except Exception as e:
+            _settle_failed(holder, e)
+            raise
 
-        combined = "".join(content_parts)
+        combined = plan.note + "".join(content_parts)
 
         # Usage tracking (same pattern as invoke)
         prompt_tokens = 0
@@ -1502,6 +1533,9 @@ class GatewayService:
                         completion_tokens = usage_dict.get("completion_tokens", 0) or 0
                     except Exception:
                         pass
+
+        if holder.get("res") is not None:
+            budget.settle(holder.pop("res"), prompt_tokens)
 
         logger.info(
             "explain finished session=%s response_len=%d prompt_tokens=%d completion_tokens=%d",
