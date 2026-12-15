@@ -178,11 +178,15 @@ class TestTools:
         ]
         assert target["ObjectName"] == "MagazineStop"
 
-    def test_read_large_value_is_truncated_with_hint(self):
+    def test_read_large_value_is_split_into_its_children(self):
         r = json.loads(
             JsonToolbox(RECORDS, result_max_chars=300).call("read", {"path": ""})
         )
-        assert "value_truncated" in r and "hint" in r
+        assert "too large for one result" in r["note"]
+        assert r["results"][0]["path"] == "/records"
+        # The child is still too large: cut, with a hint saying how to page.
+        assert "value_truncated" in r["results"][0]
+        assert '"/records/0..' in r["results"][0]["hint"]
 
     @pytest.mark.parametrize(
         "name, args, error",

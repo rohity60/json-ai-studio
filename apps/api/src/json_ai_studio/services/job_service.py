@@ -665,6 +665,16 @@ async def run_batch(
         merged, applied, failed = result.merged, result.applied, result.failed
         guard_note = result.note
         failed = [*failed, *((d, guard_note) for d in result.held)]
+        # Safety guard: held for good (no question, the job goes on).
+        failed += [(d, result.safety_note) for d in result.safety_held]
+        if result.safety_held:
+            logger.warning(
+                "job batch safety guard session=%s job=%s batch=%d held=%d",
+                session_id,
+                job["id"],
+                batch_no,
+                len(result.safety_held),
+            )
         if guard_note:
             logger.warning(
                 "job batch guard held session=%s job=%s batch=%d held=%d",

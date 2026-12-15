@@ -106,6 +106,32 @@ def _resolve(doc: Any, parts: list[str]) -> Any:
     return current
 
 
+def _child_paths(path: str, value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [f"{path}/{i}" for i in range(len(value))]
+    if isinstance(value, dict):
+        return [f"{path}/{_esc(str(k))}" for k in value]
+    return []
+
+
+def _paging_hint(path: str, value: Any) -> str:
+    """How to get the rest of a value cut at the result cap."""
+    if isinstance(value, list) and value:
+        return (
+            f"CUT at the result limit — NOT the whole value. Read its items in "
+            f'one call: read(path "{path}/0..{len(value) - 1}"), or single '
+            f'items "{path}/<index>". Do not read it again whole.'
+        )
+    if isinstance(value, dict) and value:
+        keys = [f"{path}/{_esc(str(k))}" for k in list(value)[:8]]
+        return (
+            "CUT at the result limit — NOT the whole value. Read its keys in "
+            f"one call: read(paths {json.dumps(keys, ensure_ascii=False)}"
+            f"{' …' if len(value) > 8 else ''}). Do not read it again whole."
+        )
+    return "too large to return whole: read a deeper path, or search within it (path_prefix)"
+
+
 def _int(value: Any, default: int, lo: int, hi: int) -> int:
     try:
         n = int(value)
@@ -120,7 +146,7 @@ class JsonToolbox:
     INSTRUCTIONS = """\
 TOOLS — this document is too large to show in full. Scan the SKELETON above for keys, then use your read-only tools:
 - search(query, scope?, path_prefix?, context_levels?, limit?): find scalar VALUES (scope "values", default) or KEY names (scope "keys") containing the text, case-insensitive. Returns JSON Pointer paths in document order, each value, and with context_levels=1..3 the enclosing object(s).
-- query(path, where?, limit?): elements matching FIELD CONDITIONS, same syntax as "bulk" — path with "*" wildcards, "where" filters the element matched by the LAST "*" (field names / relative pointers, "$value", "$index"; plain value = equality; operators eq, ne, in, nin, gt, gte, lt, lte, contains, exists). Use it to match SEVERAL fields at once (e.g. path "/records/*", where {"slokNumber": 23, "sectionId": "bhagavad_gita_ch_3"}) and to find what REFERS to something (e.g. path "/Exports/*/ScriptBytecode/*", where {"StackNode": -2}).
+- query(path, where?, limit?): elements matching FIELD CONDITIONS, same syntax as "bulk" — path with "*" wildcards, "where" filters the element matched by the LAST "*" (field names / relative pointers, "$value", "$index"; plain value = equality; operators eq, ne, in, nin, gt, gte, lt, lte, contains, ncontains, exists, not; combinators {"not": {...}}, {"and": [...]}, {"or": [...]}). Use it to match SEVERAL fields at once (e.g. path "/records/*", where {"slokNumber": 23, "sectionId": "bhagavad_gita_ch_3"}) and to find what REFERS to something (e.g. path "/Exports/*/ScriptBytecode/*", where {"StackNode": -2}).
 - read(path, offset?): the exact value at a JSON Pointer ("" = root). No wildcards — use query for those. A long STRING comes back in pages ("text", "length", "next_offset"): read again with offset=next_offset until you have seen the part you need (all of it, for a full proofread).
 - read(paths) or read(path "/entries/4..13"): SEVERAL values in one call — a list of pointers, or an index range of an array ("4.." = to the end). Returns as many as this AI model's limits allow ("results"); when "next_paths" is present, read those next. Never read array elements one call at a time.
 - outline(path?, top?): the largest strings and arrays under a path with their sizes — no values. Use it first when asked to review, proofread or fix "everything", to see where the content is.
@@ -128,6 +154,7 @@ T0. Tool calls come BEFORE your final answer and are not "output": the "EXACTLY 
 T0b. search = free text inside ONE value; query = conditions on fields of the same element. Never put "field: value" pairs into search.
 T0c. search finds LITERAL text that is in the document. Never search for words describing the task ("errors", "typos", "censorship", a language name, the user's sentence) — for reviews use outline, then read.
 T0d. When the user names a part ("entries 40 to 50", "the next 20 from 38"), read exactly that range (path "/entries/40..50") and nothing else. Indexes are 0-based as in the paths; if the user counts from 1, say which indexes you used.
+T0f. LOOK BEFORE YOU SAY YOU CANNOT SEE IT — if a value you need is truncated ("…") or an id, key or word the user names is not visible in the SKELETON, call search or read FIRST, before answering, refusing or asking. Never tell the user you "cannot see the full text", ask them to "point out the exact keys", or claim earlier diffs used "…" placeholders, without having read the value in this turn.
 T0e. If a read result says the turn has no room for more, stop reading: answer for what you read and state which range was covered and where to continue.
 T1. Never guess a value you cannot see: search for it, read it, and use the exact path and old_value the tools return.
 T2. Follow references (an index or id that points elsewhere, e.g. into /Imports or /Exports) by reading the target, not by assuming.
@@ -232,9 +259,22 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
         }
 
     def _search_roots(self, raw_prefix: str) -> list[tuple[list[str], Any]]:
-        """(parts, value) to search under: the prefix itself, or each element
-        of an index range such as /entries/40..50."""
+        """(parts, value) to search under: the prefix itself, each element
+        of an index range such as /entries/40..50, or every node a "*"
+        pattern such as /messages/*/text matches (prod 2026-12-14: "*" was
+        read as a missing index, the model gave up on the prefix)."""
         m = _RANGE.match(raw_prefix)
+        if not m and "*" in _parts(raw_prefix):
+            roots = [
+                (concrete, value)
+                for concrete, exists, value, _ in _walk(
+                    self.doc, _parts(raw_prefix), [], None
+                )
+                if exists
+            ]
+            if not roots:
+                raise ToolError(f"{raw_prefix}: no path matches this pattern")
+            return roots
         if not m:
             parts = _parts(raw_prefix)
             return [(parts, _resolve(self.doc, parts))]
@@ -325,7 +365,9 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
         paths = self._batch_paths(args)
         if paths is not None:
             return self._read_many(paths)
-        path = str(args.get("path", "") or "")
+        return self._read_one(str(args.get("path", "") or ""), args, split=True)
+
+    def _read_one(self, path: str, args: dict[str, Any], split: bool) -> dict[str, Any]:
         value = _resolve(self.doc, _parts(path))
         text = json.dumps(value, ensure_ascii=False, default=str)
         budget = self.result_max_chars - 200
@@ -336,11 +378,26 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
             return self._read_text(path, value, args, budget - 300)
         if len(text) <= budget:
             out["value"] = value
-        else:
-            out["value_truncated"] = text[:budget] + ELLIPSIS
-            out["hint"] = (
-                "too large to return whole: read a deeper path, or search within it (path_prefix)"
+            return out
+        children = _child_paths(path, value)
+        if split and children:
+            # Prod 2026-12-13: read /scene_execution_pipeline/steps came back
+            # cut at 4000 chars and the model re-read steps/6..10. Serve it as
+            # a batch read of its elements instead: as many as this round's
+            # room allows, with next_paths for the rest.
+            many = self._read_many(children[:_MAX_BATCH_PATHS], reserve=300)
+            many = {"path": path, "type": _type(value), **many}
+            many["note"] = (
+                f"{path or '/'} is too large for one result "
+                f"({len(text):,} chars); its {len(children):,} "
+                f"{'items' if isinstance(value, list) else 'keys'} are returned "
+                "one by one in results."
             )
+            if len(children) > _MAX_BATCH_PATHS:
+                many["more_children"] = len(children) - _MAX_BATCH_PATHS
+            return many
+        out["value_truncated"] = text[:budget] + ELLIPSIS
+        out["hint"] = _paging_hint(path, value)
         return out
 
     def _batch_paths(self, args: dict[str, Any]) -> list[str] | None:
@@ -379,10 +436,14 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
                 )
         return out
 
-    def _read_many(self, paths: list[str]) -> dict[str, Any]:
+    def _read_many(self, paths: list[str], reserve: int = 0) -> dict[str, Any]:
         """As many of `paths`, in order, as fit the batch room — the number
-        depends on each value's real size and on the deployment's limits."""
-        room = self.batch_room - 400  # envelope: counts, next_paths, hint
+        depends on each value's real size and on the deployment's limits.
+        `reserve`: chars the caller adds to the envelope."""
+        # Envelope: counts, hint, and up to 20 next_paths (long pointers add
+        # up: 20 × "/scene_execution_pipeline/steps/12").
+        envelope = 400 + sum(len(p) + 4 for p in paths[:20]) + reserve
+        room = self.batch_room - envelope
         results: list[dict[str, Any]] = []
         used = 0
         done = 0
@@ -399,8 +460,11 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
                 if results:
                     break
                 # Even one value is too large: page / truncate it as a
-                # single read would.
-                entry = self.read({"path": path})
+                # single read would (never split again inside a batch).
+                try:
+                    entry = self._read_one(path, {"path": path}, split=False)
+                except ToolError as exc:
+                    entry = {"path": path, "error": str(exc)}
                 size = len(json.dumps(entry, ensure_ascii=False, default=str))
             results.append(entry)
             used += size
@@ -567,7 +631,7 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
                             },
                             "path_prefix": {
                                 "type": "string",
-                                "description": "Only search under this JSON Pointer (e.g. /Exports/12), inside one long string (e.g. /data/description), or in an index range (e.g. /entries/40..50).",
+                                "description": 'Only search under this JSON Pointer (e.g. /Exports/12), inside one long string (e.g. /data/description), in an index range (e.g. /entries/40..50), or under every element a "*" pattern matches (e.g. /messages/*/text).',
                             },
                             "context_levels": {
                                 "type": "integer",

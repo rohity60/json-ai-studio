@@ -16,7 +16,7 @@ from uuid import uuid4
 from ..db.session_store import store
 from ..bulk_edits import extract_bulk, extract_question
 from ..answer_pipeline import MISSING as _MISSING
-from ..answer_pipeline import apply_guarded, expand_answer
+from ..answer_pipeline import apply_guarded, blanks_to_deletes, expand_answer
 from ..answer_pipeline import value_at as _value_at
 from ..diff_utils import (
     TRUNCATION_REASON,
@@ -259,6 +259,15 @@ async def _stream_llm(
             diffs, bulk_ops, working_json, get_settings().bulk_max_matches
         )
         diffs, bulk_notes = expanded.diffs, expanded.notes
+        # "Delete X" answered with X set to "" (prod 2026-12-13): a delete.
+        requests = [message]
+        if chat_history_service.is_short_reply(message):
+            requests += [
+                str(m.get("content", ""))
+                for m in list(history or [])[-2:]
+                if m.get("role") == "user"
+            ]
+        diffs, _ = blanks_to_deletes(diffs, working_json, requests)
         if expanded.bulk_ops:
             explanation = bulk_explanation or explanation
             outcome["bulk"] = expanded.bulk_ops
@@ -327,7 +336,15 @@ async def _stream_llm(
         yield progress.applying(len(diffs))  # B-52
         result = apply_guarded(diffs, working_json, message)
         merged, applied, failed = result.merged, result.applied, result.failed
-        guard_note = result.note or ""
+        guard_note = " ".join(n for n in (result.safety_note, result.note) if n)
+        if result.safety_held:
+            logger.warning(
+                "safety guard session=%s held=%d paths=%s",
+                session_id,
+                len(result.safety_held),
+                [d.get("path") for d in result.safety_held],
+            )
+            outcome["safety_held"] = len(result.safety_held)
         if result.question:
             question = result.question  # the held diffs depend on it
             outcome["question"] = question
