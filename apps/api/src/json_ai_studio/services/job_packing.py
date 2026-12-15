@@ -176,6 +176,7 @@ RULES:
 3. Use "modify" with a full new value only for short values, or to fill a field that is missing or empty. Never rewrite a long string in full.
 4. A line with "text_page" shows only PART of a long string (characters "offset".. of "length"). Use only replace_text on its path, only on text you see; a page that starts or ends mid-sentence is not an error.
 5. Keep everything the task does not ask to change. Emit a diff ONLY for a value you actually change — never repeat a record or field unchanged (that wastes the output and the answer gets cut off). If nothing needs changing: {"diffs": [], "explanation": "No changes needed."}
+6. When the task says to delete, drop or keep only some records, remove a WHOLE record with {"path": "<the record's path>", "operation": "delete", "old_value": null, "new_value": null} — decide each record by reading it, and never delete one you are unsure about.
 """
 
 

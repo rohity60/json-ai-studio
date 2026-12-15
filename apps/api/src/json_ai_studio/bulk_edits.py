@@ -22,8 +22,14 @@ Pattern rules:
   ``*``. Keys are field names or relative pointers ("a/b"); ``$value`` is
   the target value itself; ``$index`` is the array index (or key) matched by
   the last ``*``. A plain value means equality; an object uses operators
-  eq, ne, in, nin, gt, gte, lt, lte, contains (case-insensitive substring),
-  exists.
+  eq, ne, in, nin, gt, gte, lt, lte, contains (case-insensitive substring;
+  a list of strings = any of them), ncontains (contains none), exists, and
+  ``not`` (negates an operator object). Combinators at field level:
+  ``{"not": <where>}``, ``{"and": [<where>, ...]}``, ``{"or": [...]}``
+  (prod 2026-12-14: "keep only Class 11 Math, delete everything else" sent
+  ``not`` → "unknown operator", 0 diffs). ``contains`` on a list of text
+  parts (Telegram exports: ``text`` is a string OR ``[{"type", "text"}, ...]``)
+  matches the parts' concatenated text.
 - ``operation``: modify (set), add (set only where the key is missing),
   delete (remove the matched node).
 - ``new_value`` may be ``{"$from": "<field>"}`` to copy, per element, the
@@ -199,21 +205,49 @@ _OPERATOR_ALIASES = {
     "le": "lte",
     "not_in": "nin",
     "includes": "contains",
+    "not_contains": "ncontains",
+    "notcontains": "ncontains",
+    "excludes": "ncontains",
+    "$not": "not",
+    "$and": "and",
+    "$or": "or",
 }
+
+_COMBINATORS = {"not", "and", "or", "$not", "$and", "$or"}
 
 
 def _clean_key(key: Any) -> str:
     return str(key).strip().strip("\\\"'").strip()
 
 
+def _normalize_cond(cond: Any) -> Any:
+    if not isinstance(cond, dict):
+        return cond
+    out: dict[str, Any] = {}
+    for op, v in cond.items():
+        op = _clean_key(op).lower()
+        if op in ("not", "$not"):
+            v = _normalize_cond(v)
+        elif op in ("and", "or", "$and", "$or") and isinstance(v, list):
+            v = [_normalize_cond(c) for c in v]
+        out[op] = v
+    return out
+
+
 def normalize_where(where: dict[str, Any]) -> dict[str, Any]:
     """Undo quoting some models add to keys: {"\\"id\\"": {"\\"gte\\"": 5}}
-    silently matched nothing (prod 2026-11-10). Operators are lowercased."""
+    silently matched nothing (prod 2026-11-10). Operators are lowercased;
+    combinators (not / and / or) are normalised recursively."""
     out: dict[str, Any] = {}
     for field, cond in where.items():
-        if isinstance(cond, dict):
-            cond = {_clean_key(op).lower(): v for op, v in cond.items()}
-        out[_clean_key(field)] = cond
+        field = _clean_key(field)
+        low = field.lower()
+        if low in _COMBINATORS and isinstance(cond, dict):
+            out[low] = normalize_where(cond)
+        elif low in _COMBINATORS and isinstance(cond, list):
+            out[low] = [normalize_where(c) if isinstance(c, dict) else c for c in cond]
+        else:
+            out[field] = _normalize_cond(cond)
     return out
 
 
@@ -221,11 +255,46 @@ def _container(value: Any) -> bool:
     return isinstance(value, (dict, list))
 
 
+def _text_of(actual: Any) -> str:
+    """Haystack for ``contains``: a string as is; a list of text parts
+    (strings or ``{"text": ...}`` objects, as in Telegram exports) as their
+    concatenated text; anything else as JSON."""
+    if isinstance(actual, str):
+        return actual
+    if isinstance(actual, list) and all(
+        isinstance(p, str) or (isinstance(p, dict) and isinstance(p.get("text"), str))
+        for p in actual
+    ):
+        return "".join(p if isinstance(p, str) else p["text"] for p in actual)
+    return json.dumps(actual, ensure_ascii=False)
+
+
+def _contains(actual: Any, expected: Any) -> bool:
+    hay = _text_of(actual).casefold()
+    needles = expected if isinstance(expected, list) else [expected]
+    return any(str(n).casefold() in hay for n in needles)
+
+
 def _check(actual: Any, cond: Any) -> bool:
     if not isinstance(cond, dict):
         return actual is not _MISSING and _norm(actual) == _norm(cond)
     for raw_op, expected in cond.items():
         op = _OPERATOR_ALIASES.get(str(raw_op).strip().lower(), raw_op)
+        if op == "not":
+            if _check(actual, expected):
+                return False
+            continue
+        if op in ("and", "or"):
+            if not isinstance(expected, list):
+                raise BulkEditError(f"{op!r} needs a list of conditions")
+            hits = [_check(actual, c) for c in expected]
+            if not (all(hits) if op == "and" else any(hits)):
+                return False
+            continue
+        if op == "ncontains":
+            if actual is not _MISSING and _contains(actual, expected):
+                return False
+            continue
         if op == "exists":
             if (actual is not _MISSING) != bool(expected):
                 return False
@@ -250,12 +319,7 @@ def _check(actual: Any, cond: Any) -> bool:
             elif op == "lte":
                 ok = actual <= expected
             elif op == "contains":
-                hay = (
-                    json.dumps(actual, ensure_ascii=False)
-                    if not isinstance(actual, str)
-                    else actual
-                )
-                ok = str(expected).casefold() in hay.casefold()
+                ok = _contains(actual, expected)
             else:
                 raise BulkEditError(f"unknown operator {op!r}")
         except TypeError:  # e.g. "abc" > 5
@@ -268,6 +332,20 @@ def _check(actual: Any, cond: Any) -> bool:
 def _matches(where: dict[str, Any], anchor: tuple | None, value: Any) -> bool:
     node, key = anchor if anchor else (None, None)
     for field, cond in where.items():
+        if field in _COMBINATORS:
+            op = _OPERATOR_ALIASES.get(field, field)
+            if op == "not":
+                if not isinstance(cond, dict):
+                    raise BulkEditError("'not' needs a where object")
+                if _matches(cond, anchor, value):
+                    return False
+                continue
+            if not isinstance(cond, list) or not all(isinstance(c, dict) for c in cond):
+                raise BulkEditError(f"{op!r} needs a list of where objects")
+            hits = [_matches(c, anchor, value) for c in cond]
+            if not (all(hits) if op == "and" else any(hits)):
+                return False
+            continue
         if field == "$value":
             actual = value
         elif field == "$index":
