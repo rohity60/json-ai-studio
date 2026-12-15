@@ -259,9 +259,22 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
         }
 
     def _search_roots(self, raw_prefix: str) -> list[tuple[list[str], Any]]:
-        """(parts, value) to search under: the prefix itself, or each element
-        of an index range such as /entries/40..50."""
+        """(parts, value) to search under: the prefix itself, each element
+        of an index range such as /entries/40..50, or every node a "*"
+        pattern such as /messages/*/text matches (prod 2026-12-14: "*" was
+        read as a missing index, the model gave up on the prefix)."""
         m = _RANGE.match(raw_prefix)
+        if not m and "*" in _parts(raw_prefix):
+            roots = [
+                (concrete, value)
+                for concrete, exists, value, _ in _walk(
+                    self.doc, _parts(raw_prefix), [], None
+                )
+                if exists
+            ]
+            if not roots:
+                raise ToolError(f"{raw_prefix}: no path matches this pattern")
+            return roots
         if not m:
             parts = _parts(raw_prefix)
             return [(parts, _resolve(self.doc, parts))]
@@ -618,7 +631,7 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
                             },
                             "path_prefix": {
                                 "type": "string",
-                                "description": "Only search under this JSON Pointer (e.g. /Exports/12), inside one long string (e.g. /data/description), or in an index range (e.g. /entries/40..50).",
+                                "description": 'Only search under this JSON Pointer (e.g. /Exports/12), inside one long string (e.g. /data/description), in an index range (e.g. /entries/40..50), or under every element a "*" pattern matches (e.g. /messages/*/text).',
                             },
                             "context_levels": {
                                 "type": "integer",

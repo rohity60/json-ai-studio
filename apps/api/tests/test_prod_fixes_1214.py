@@ -157,3 +157,35 @@ def test_review_batch_may_delete_whole_records_without_old_value():
     )
     assert [m["id"] for m in out.merged["messages"]] == [0, 2]
     assert out.applied[0]["old_value"]["id"] == 1  # filled for reject
+
+
+# -- 3. search path_prefix with "*" -----------------------------------------
+
+
+def _toolbox(doc):
+    from src.json_ai_studio.json_tools import JsonToolbox
+
+    return JsonToolbox(doc)
+
+
+def test_search_prefix_wildcard_searches_every_element():
+    # prod 2026-12-14: path_prefix "/messages/*" → 61-char error, model
+    # retried without the "*".
+    box = _toolbox(TG)
+    out = box.search({"query": "lecture", "path_prefix": "/messages/*"})
+    paths = [m["path"] for m in out["matches"]]
+    assert paths == ["/messages/0/text", "/messages/1/text/1", "/messages/2/text"]
+    narrow = box.search({"query": "class", "path_prefix": "/messages/*/text"})
+    assert narrow["total"] == 3
+
+
+def test_search_prefix_wildcard_with_context_and_no_match():
+    from src.json_ai_studio.json_tools import ToolError
+
+    box = _toolbox(TG)
+    out = box.search(
+        {"query": "physics", "path_prefix": "/messages/*", "context_levels": 1}
+    )
+    assert out["matches"][0]["context"]["path"] == "/messages/2"
+    with pytest.raises(ToolError, match="no path matches"):
+        box.search({"query": "x", "path_prefix": "/nope/*"})
