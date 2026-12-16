@@ -14,9 +14,11 @@ from typing import Any, AsyncGenerator
 from uuid import uuid4
 
 from ..db.session_store import store
+from ..bulk_edits import KNOWN_OPERATORS as BULK_OPERATORS
 from ..bulk_edits import extract_bulk, extract_question
+from ..bulk_edits import syntax_errors as bulk_syntax_errors
 from ..answer_pipeline import MISSING as _MISSING
-from ..answer_pipeline import apply_guarded, expand_answer
+from ..answer_pipeline import apply_guarded, blanks_to_deletes, expand_answer
 from ..answer_pipeline import value_at as _value_at
 from ..diff_utils import (
     TRUNCATION_REASON,
@@ -90,6 +92,23 @@ def _short(value: Any, limit: int = 120) -> str:
     new_value (e.g. an embedded object) doesn't flood the log line."""
     text = repr(value)
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+_BULK_REASK = (
+    "[Server note] Your previous answer could not be applied: {errors}. "
+    'Bulk "where" supports only these operators: {ops}, plus the '
+    'combinators not / and / or (e.g. {{"text": {{"ncontains": "x"}}}} or '
+    '{{"not": {{"text": {{"contains": "x"}}}}}}). Answer the request '
+    "above again in full using only this syntax; if it cannot be expressed, "
+    "use individual diffs or ask the user."
+)
+
+
+def _bulk_reask_message(message: str, errors: list[str]) -> str:
+    note = _BULK_REASK.format(
+        errors="; ".join(errors[:5]), ops=", ".join(BULK_OPERATORS)
+    )
+    return f"{message}\n\n{note}"
 
 
 async def _stream_llm(
@@ -186,79 +205,109 @@ async def _stream_llm(
                 )
             return plan
 
-        content_parts: list[str] = []
-        error_payload: dict[str, Any] | None = None
-        quota_hit = False
-        async for event_text in GatewayService.invoke(
-            session_id,
-            message,
-            principal,
-            "",
-            reasoning=reasoning,
-            planner=planner,
-            trace=trace,
-            resume=resume,
-        ):
-            yield event_text
-            event, payload = parse_sse(event_text)
-            if event == "thinking" and payload is not None:
-                text = payload.get("text")
-                if isinstance(text, str):
-                    content_parts.append(text)
-            elif event == "error" and payload is not None:
-                error_payload = payload
-            elif event in (
-                "rate_limit",
-                "credit_limit",
-                "service_unavailable",
-                "input_too_large",
+        reasked = False
+        while True:
+            content_parts: list[str] = []
+            error_payload: dict[str, Any] | None = None
+            quota_hit = False
+            async for event_text in GatewayService.invoke(
+                session_id,
+                message,
+                principal,
+                "",
+                reasoning=reasoning,
+                planner=planner,
+                trace=trace,
+                resume=resume,
             ):
-                quota_hit = True
+                yield event_text
+                event, payload = parse_sse(event_text)
+                if event == "thinking" and payload is not None:
+                    text = payload.get("text")
+                    if isinstance(text, str):
+                        content_parts.append(text)
+                elif event == "error" and payload is not None:
+                    error_payload = payload
+                elif event in (
+                    "rate_limit",
+                    "credit_limit",
+                    "service_unavailable",
+                    "input_too_large",
+                ):
+                    quota_hit = True
 
-        # The rate_limit/credit_limit/service_unavailable/input_too_large
-        # event was already
-        # forwarded to the client (it becomes a popup); stop here so we don't
-        # emit a misleading "complete" with an empty explanation.
-        if quota_hit:
-            return
+            # The rate_limit/credit_limit/service_unavailable/input_too_large
+            # event was already
+            # forwarded to the client (it becomes a popup); stop here so we don't
+            # emit a misleading "complete" with an empty explanation.
+            if quota_hit:
+                return
 
-        combined = "".join(content_parts)
-        logger.info("chat stream finished response_len=%d", len(combined))
-        logger.debug("llm raw output (full) session=%s: %s", session_id, combined)
+            combined = "".join(content_parts)
+            logger.info("chat stream finished response_len=%d", len(combined))
+            logger.debug("llm raw output (full) session=%s: %s", session_id, combined)
 
-        if error_payload is not None:
-            yield sse(
-                "complete",
-                {
-                    "working_json": working_json,
-                    "explanation": (
-                        "The AI request failed: "
-                        f"{error_payload.get('error', 'unknown error')}. "
-                        "No changes were made."
-                    ),
-                },
+            if error_payload is not None:
+                yield sse(
+                    "complete",
+                    {
+                        "working_json": working_json,
+                        "explanation": (
+                            "The AI request failed: "
+                            f"{error_payload.get('error', 'unknown error')}. "
+                            "No changes were made."
+                        ),
+                    },
+                )
+                return
+
+            diffs, explanation = parse_llm_response(combined)
+            # Bulk ops (pattern + where) are expanded server-side against the
+            # full document into ordinary diffs — the model may only have seen a
+            # skeleton, and listing hundreds of diffs would blow the output cap.
+            bulk_ops, bulk_explanation = extract_bulk(combined)
+            # Clarifying question with options (ADR-0024); rendered as buttons.
+            question = extract_question(combined)
+            if focus_path:
+                # The model saw only the focused subtree; re-anchor its paths.
+                for entry in [*diffs, *bulk_ops]:
+                    for key in ("path", "from"):  # "from": move ops
+                        if isinstance(entry.get(key), str):
+                            entry[key] = focus_path + entry[key]
+            if question:
+                outcome["question"] = question
+            expanded = expand_answer(
+                diffs, bulk_ops, working_json, get_settings().bulk_max_matches
             )
-            return
+            bad = bulk_syntax_errors(expanded.bulk_ops)
+            if not bad or reasked or resume is not None:
+                break
+            # One re-ask with the error and the supported syntax: an
+            # invented operator ({"not": ...}, prod 2026-12-14) would
+            # otherwise end the turn with nothing done.
+            reasked = True
+            logger.warning(
+                "bulk syntax errors session=%s errors=%s; re-asking once",
+                session_id,
+                bad,
+            )
+            yield progress.progress_event(
+                "reasking", "Fixing an invalid filter in the answer — asking again"
+            )
+            model_message = _bulk_reask_message(model_message, bad)
+            if outcome is not None:
+                outcome.pop("question", None)
 
-        diffs, explanation = parse_llm_response(combined)
-        # Bulk ops (pattern + where) are expanded server-side against the
-        # full document into ordinary diffs — the model may only have seen a
-        # skeleton, and listing hundreds of diffs would blow the output cap.
-        bulk_ops, bulk_explanation = extract_bulk(combined)
-        # Clarifying question with options (ADR-0024); rendered as buttons.
-        question = extract_question(combined)
-        if focus_path:
-            # The model saw only the focused subtree; re-anchor its paths.
-            for entry in [*diffs, *bulk_ops]:
-                for key in ("path", "from"):  # "from": move ops
-                    if isinstance(entry.get(key), str):
-                        entry[key] = focus_path + entry[key]
-        if question:
-            outcome["question"] = question
-        expanded = expand_answer(
-            diffs, bulk_ops, working_json, get_settings().bulk_max_matches
-        )
         diffs, bulk_notes = expanded.diffs, expanded.notes
+        # "Delete X" answered with X set to "" (prod 2026-12-13): a delete.
+        requests = [message]
+        if chat_history_service.is_short_reply(message):
+            requests += [
+                str(m.get("content", ""))
+                for m in list(history or [])[-2:]
+                if m.get("role") == "user"
+            ]
+        diffs, _ = blanks_to_deletes(diffs, working_json, requests)
         if expanded.bulk_ops:
             explanation = bulk_explanation or explanation
             outcome["bulk"] = expanded.bulk_ops
@@ -327,7 +376,15 @@ async def _stream_llm(
         yield progress.applying(len(diffs))  # B-52
         result = apply_guarded(diffs, working_json, message)
         merged, applied, failed = result.merged, result.applied, result.failed
-        guard_note = result.note or ""
+        guard_note = " ".join(n for n in (result.safety_note, result.note) if n)
+        if result.safety_held:
+            logger.warning(
+                "safety guard session=%s held=%d paths=%s",
+                session_id,
+                len(result.safety_held),
+                [d.get("path") for d in result.safety_held],
+            )
+            outcome["safety_held"] = len(result.safety_held)
         if result.question:
             question = result.question  # the held diffs depend on it
             outcome["question"] = question

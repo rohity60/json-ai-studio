@@ -205,6 +205,28 @@ _QUESTION_START = _rx(
     r"liste|conte|resum(a|e|ir)|que|cual|cuales|cuant[oa]s?|donde|quien|"
     r"explica|muestra|lista|cuenta)\b"
 )
+# "keep only the Class 11 maths lectures", "delete everything except X":
+# a filter by MEANING over a collection. Which record matches needs reading
+# each one, not a keyword where (prod 2026-12-14: 0 or thousands of deletes
+# from one guessed filter) → a review job when it does not fit one turn;
+# every delete then stays a pending diff.
+_KEEP_ONLY = _rx(
+    r"\b(keep|retain|leave|preserve)\s+(only|just)\b"
+    r"|\b(only|just)\s+keep\b"
+    r"|\b(delete|remove|drop|erase|discard|get rid of)\s+(everything|all|"
+    r"every\w*|anything|the rest|all the rest|all others|the others)\b"
+    r"[^.?!]{0,40}\b(else|except|but|apart from|other than|besides|"
+    r"that (is|are)n'?t|not)\b"
+    r"|\b(mant(er|enha|ener|en|enga)|deix(e|ar|a)|dej(a|ar|e)|conserv(e|ar|a))\s+"
+    r"(apenas|somente|so|solo|solamente|unicamente)\b"
+)
+# "keep only the first 100": positional — a $index bulk edit, not a review.
+_POSITIONAL = _rx(
+    r"\b(first|last|top|bottom|primeir[oa]s?|ultim[oa]s?|primer[oa]s?)\s+\d+"
+    r"|\$index"
+)
+# A quoted literal ("keep only status 'done'") is a value filter, not meaning.
+_QUOTED = re.compile(r"[\"'“‘][^\"'”’]{1,60}[\"'”’]")
 _POINTER = re.compile(r"(?<![\w/])(/[\w~.-]+(?:/[\w~.-]+)*)")
 
 
@@ -251,6 +273,14 @@ def _classify(text: str, stats: DocStats) -> Intent:
     named = _named_scope(text, stats)
     fields = _named_fields(text, stats)
     short_fields = fields - stats.text_keys
+
+    if (
+        _KEEP_ONLY.search(text)
+        and stats.collections
+        and not _POSITIONAL.search(text)
+        and not _QUOTED.search(text)
+    ):
+        return Intent(REVIEW, named, "review.keep_only")
 
     if strong or weak or open_search:
         if _SPECIFIC.search(text):
@@ -301,6 +331,7 @@ def might_be_review(message: str) -> bool:
         _STRONG_REVIEW.search(text)
         or _WEAK_REVIEW.search(text)
         or _OPEN_SEARCH.search(text)
+        or _KEEP_ONLY.search(text)
     )
 
 

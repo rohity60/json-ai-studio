@@ -178,11 +178,15 @@ class TestTools:
         ]
         assert target["ObjectName"] == "MagazineStop"
 
-    def test_read_large_value_is_truncated_with_hint(self):
+    def test_read_large_value_is_split_into_its_children(self):
         r = json.loads(
             JsonToolbox(RECORDS, result_max_chars=300).call("read", {"path": ""})
         )
-        assert "value_truncated" in r and "hint" in r
+        assert "too large for one result" in r["note"]
+        assert r["results"][0]["path"] == "/records"
+        # The child is still too large: cut, with a hint saying how to page.
+        assert "value_truncated" in r["results"][0]
+        assert '"/records/0..' in r["results"][0]["hint"]
 
     @pytest.mark.parametrize(
         "name, args, error",
@@ -733,3 +737,17 @@ async def test_final_tool_markup_re_asked_only_once(gateway, monkeypatch):
     )
     await _run(gateway.gw, JsonToolbox(RECORDS))
     assert len(gateway.calls) == 3  # no third attempt
+
+
+def test_keys_search_falls_back_to_values():
+    # Live eval 2026-12-16 (nvidia): "Find NP-04" searched scope "keys" only,
+    # found nothing and told the user NP-04 does not exist (it is an id VALUE).
+    doc = {"rules": [{"id": "NP-03", "rule": "a"}, {"id": "NP-04", "rule": "b"}]}
+    res = JsonToolbox(doc).search({"query": "NP-04", "scope": "keys"})
+    assert res["total"] == 1
+    assert res["matches"][0]["path"] == "/rules/1/id"
+    assert "searched values instead" in res["note"]
+    none = JsonToolbox(doc).search({"query": "NP-99", "scope": "keys"})
+    assert none["total"] == 0 and "no value contains it either" in none["note"]
+    keyed = JsonToolbox(doc).search({"query": "rule", "scope": "keys"})
+    assert keyed["total"] == 3 and "note" not in keyed  # rules + 2× rule

@@ -336,6 +336,59 @@ _FINAL_REASK = (
 _TOOL_MARKUP = re.compile(r"<tool_call>|<function=|<\|tool_call|\"tool_calls\"\s*:")
 
 
+# A final answer that says it cannot see / needs a value, given while tools
+# remain and none was called this turn (prod 2026-12-13, thinking off: 6 of
+# 12 turns answered from the truncated skeleton — "point out exact keys",
+# "cannot see full text" — without one search/read).
+_LOOKUP_NUDGE = (
+    "You answered without calling any tool, but your answer says you cannot "
+    "see or need a value. The document is too large to show; your tools can "
+    "read all of it. Call search (an id or word the user named) or read (the "
+    "path) NOW, then answer with the single JSON object. Do not ask the user "
+    "for values you can look up."
+)
+_CANT_SEE = re.compile(
+    r"\b(can ?not|can't|unable to|don't|do not|couldn't|could not) "
+    r"(see|view|access|read|find|locate|verify|confirm)\b"
+    r"|\bnot (visible|shown|included|available|present)\b"
+    r"|\btruncat\w*|\bfull (text|value|content)s?\b|\bskeleton\b"
+    r"|\bexact (keys?|paths?|values?|text|wording|ids?)\b|\bpoint out\b"
+    r"|\bplaceholders?\b|\bplease (provide|share|paste|specify|confirm)\b"
+    r"|\bneed (the|to see|more)\b",
+    re.IGNORECASE,
+)
+
+
+def _call_key(name: str, arguments: Any) -> str:
+    """One tool call, normalised (argument order / spacing ignored)."""
+    try:
+        args = json.loads(arguments) if isinstance(arguments, str) else arguments
+        canon = json.dumps(args or {}, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        canon = str(arguments)
+    return f"{name}:{canon}"
+
+
+def needs_lookup(text: str | None) -> bool:
+    """An answer with no changes that says it lacks a value it could read."""
+    from .diff_utils import parse_llm_response
+
+    if not text or '"bulk"' in text:
+        return False
+    diffs, explanation = parse_llm_response(text)
+    if diffs:
+        return False
+    question = ""
+    try:
+        payload = json.loads(text)
+        q = payload.get("question") if isinstance(payload, dict) else None
+        if isinstance(q, dict):
+            question = str(q.get("text") or "")
+    except ValueError:
+        pass
+    return bool(_CANT_SEE.search(f"{explanation} {question}"))
+
+
 def looks_like_tool_markup(text: str | None) -> bool:
     """A reply that is a tool call written as text, not an answer."""
     if not text or not _TOOL_MARKUP.search(text):
@@ -1067,6 +1120,9 @@ class GatewayService:
         start_round = min(max(0, start_round), max_rounds)
         round_no = start_round
         reasked = False
+        nudged = False  # re-asked once to look up instead of guessing
+        seen_calls: dict[str, int] = {}  # tool call → round it first ran in
+        called = start_round > 0  # a tool ran in this turn
         # One spare final round, used only to re-ask after a final reply that
         # is tool-call markup instead of the answer (_FINAL_REASK).
         for round_no in [*range(start_round, max_rounds + 1), max_rounds]:
@@ -1212,6 +1268,24 @@ class GatewayService:
             message = response.choices[0].message
             calls = list(getattr(message, "tool_calls", None) or [])
             content = message.content or ""
+            if (
+                not calls
+                and not final
+                and not called
+                and not nudged
+                and round_no + 1 < max_rounds
+                and needs_lookup(content)
+            ):
+                nudged = True
+                logger.warning(
+                    "tool loop session=%s answer claims missing values with no "
+                    "tool call; re-asking once to look up",
+                    session_id,
+                )
+                messages.append({"role": "assistant", "content": content})
+                messages.append({"role": "user", "content": _LOOKUP_NUDGE})
+                content = ""
+                continue
             if not calls or final:
                 if final and not reasked and looks_like_tool_markup(content):
                     # Live 2026-11-24 (nvidia): with tool_choice "none" the
@@ -1258,8 +1332,34 @@ class GatewayService:
                 last_round=round_no + 1 >= max_rounds,
             )
             finished: list[dict[str, Any]] = []
+            called = True
             for c in calls:
-                result = toolbox.call(c.function.name, c.function.arguments)
+                # Same call again in this turn (prod 2026-12-13: identical
+                # `search NP-07` in rounds 1 and 2): a short note, not the
+                # payload a second time.
+                key = _call_key(c.function.name, c.function.arguments)
+                if key in seen_calls:
+                    first = seen_calls[key]
+                    toolbox.last_result = {"same_as_round": first}
+                    result = json.dumps(
+                        {
+                            "same_as_round": first,
+                            "note": f"Identical to your {c.function.name} call "
+                            f"in round {first}: its result is above. Do not "
+                            "repeat a call; use that result, or read a "
+                            "different path / offset.",
+                        }
+                    )
+                    logger.info(
+                        "tool call deduped session=%s round=%d name=%s first_round=%d",
+                        session_id,
+                        round_no + 1,
+                        c.function.name,
+                        first,
+                    )
+                else:
+                    seen_calls[key] = round_no + 1
+                    result = toolbox.call(c.function.name, c.function.arguments)
                 finished.append(
                     {
                         "id": c.id,
@@ -1328,7 +1428,7 @@ class GatewayService:
         with a structured detail dict (login_available, retry_after).
         """
         await llm_clients.close_retired()
-        from .prompting import EXPLAIN_TEMPLATE
+        from .services.explain_planner import plan_explain
 
         await credit_service.check(principal)
 
@@ -1337,14 +1437,20 @@ class GatewayService:
         resolved_model = f"{deployment.model_prefix}{deployment.base_model}"
         litellm_model = deployment.litellm_model(resolved_model)
 
-        system_prompt = EXPLAIN_TEMPLATE
+        # Same planning as a chat turn: compact inline when it fits, else
+        # skeleton + sampled records (prod 2026-12-14: a 235 KB doc sent
+        # pretty-printed cost 144,781 prompt tokens in one click).
+        plan = plan_explain(working_json, deployment, litellm_model)
         logger.info(
-            "explain invoke session=%s model=%s deployment=%s principal=%s working_keys=%d",
+            "explain invoke session=%s model=%s deployment=%s principal=%s "
+            "working_keys=%d mode=%s est_tokens=%d",
             session_id,
             resolved_model,
             deployment.name,
             mask_secret(principal.quota_key),
             len(working_json),
+            plan.mode,
+            plan.raw_estimate,
         )
         logger.debug(
             "explain request session=%s working_json=%s", session_id, working_json
@@ -1353,38 +1459,63 @@ class GatewayService:
         content_parts: list[str] = []
         last_chunk = None
 
-        response = await litellm.acompletion(
-            model=litellm_model,
-            base_url=deployment.base_url,
-            api_key=deployment.api_key or None,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": "Here is the JSON to explain:\n"
-                    + json.dumps(working_json, indent=2),
+        # Gate through the deployment budget like chat calls (ADR-0025).
+        holder: dict[str, Any] = {}
+        try:
+            async for _ in _acquire(
+                deployment, litellm_model, plan.raw_estimate, holder
+            ):
+                pass  # no stream to show the countdown on: just wait
+        except BudgetExhausted as e:
+            logger.warning(
+                "explain session=%s deployment=%s budget exhausted retry_after=%.1fs",
+                session_id,
+                deployment.name,
+                e.retry_after,
+            )
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": "rate_limit",
+                    "scope": "model",
+                    "message": MODEL_BUSY_MESSAGE,
+                    "retry_after": (
+                        60
+                        if math.isinf(e.retry_after)
+                        else max(1, math.ceil(e.retry_after))
+                    ),
+                    "login_available": False,
                 },
-            ],
-            stream=True,
-            timeout=120.0,
-            num_retries=0,
-            max_tokens=get_settings().llm_max_tokens,
-            stream_options={"include_usage": True},
-            **deployment.completion_params(resolved_model),
-        )
-        async for chunk in response:
-            last_chunk = chunk
-            if not getattr(chunk, "choices", None):
-                continue
-            delta = chunk.choices[0].delta
-            if isinstance(delta, dict):
-                text = delta.get("content")
-            else:
-                text = getattr(delta, "content", None)
-            if text:
-                content_parts.append(text)
+            )
+        try:
+            response = await litellm.acompletion(
+                model=litellm_model,
+                base_url=deployment.base_url,
+                api_key=deployment.api_key or None,
+                messages=plan.messages,
+                stream=True,
+                timeout=120.0,
+                num_retries=0,
+                max_tokens=get_settings().llm_max_tokens,
+                stream_options={"include_usage": True},
+                **deployment.completion_params(resolved_model),
+            )
+            async for chunk in response:
+                last_chunk = chunk
+                if not getattr(chunk, "choices", None):
+                    continue
+                delta = chunk.choices[0].delta
+                if isinstance(delta, dict):
+                    text = delta.get("content")
+                else:
+                    text = getattr(delta, "content", None)
+                if text:
+                    content_parts.append(text)
+        except Exception as e:
+            _settle_failed(holder, e)
+            raise
 
-        combined = "".join(content_parts)
+        combined = plan.note + "".join(content_parts)
 
         # Usage tracking (same pattern as invoke)
         prompt_tokens = 0
@@ -1402,6 +1533,9 @@ class GatewayService:
                         completion_tokens = usage_dict.get("completion_tokens", 0) or 0
                     except Exception:
                         pass
+
+        if holder.get("res") is not None:
+            budget.settle(holder.pop("res"), prompt_tokens)
 
         logger.info(
             "explain finished session=%s response_len=%d prompt_tokens=%d completion_tokens=%d",

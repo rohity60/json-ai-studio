@@ -43,6 +43,7 @@ SUITES = {
     "review": "test_review_live.py",
     "id_index": "test_id_index_live.py",
     "text_edits": "test_text_edits_live.py",
+    "prod_replay": "test_prod_replay_live.py",
 }
 
 
