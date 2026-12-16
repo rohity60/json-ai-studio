@@ -737,3 +737,17 @@ async def test_final_tool_markup_re_asked_only_once(gateway, monkeypatch):
     )
     await _run(gateway.gw, JsonToolbox(RECORDS))
     assert len(gateway.calls) == 3  # no third attempt
+
+
+def test_keys_search_falls_back_to_values():
+    # Live eval 2026-12-16 (nvidia): "Find NP-04" searched scope "keys" only,
+    # found nothing and told the user NP-04 does not exist (it is an id VALUE).
+    doc = {"rules": [{"id": "NP-03", "rule": "a"}, {"id": "NP-04", "rule": "b"}]}
+    res = JsonToolbox(doc).search({"query": "NP-04", "scope": "keys"})
+    assert res["total"] == 1
+    assert res["matches"][0]["path"] == "/rules/1/id"
+    assert "searched values instead" in res["note"]
+    none = JsonToolbox(doc).search({"query": "NP-99", "scope": "keys"})
+    assert none["total"] == 0 and "no value contains it either" in none["note"]
+    keyed = JsonToolbox(doc).search({"query": "rule", "scope": "keys"})
+    assert keyed["total"] == 3 and "note" not in keyed  # rules + 2× rule

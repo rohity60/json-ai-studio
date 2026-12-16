@@ -251,12 +251,24 @@ T4. Tools only read. When done, reply with the usual single JSON object. Analysi
                     matches.append(match)
             if isinstance(value, (dict, list)):
                 stack.extend(reversed(_children(value, parts)))
-        return {
+        result = {
             "query": query,
             "total": total,
             "matches": matches,
             "truncated": total > len(matches),
         }
+        if scope == "keys" and not total:
+            # An id like "NP-04" is a VALUE, not a key name: a keys-only
+            # search found nothing and the model told the user it does not
+            # exist (live eval 2026-12-16, nvidia). Search values too.
+            found = self.search({**args, "scope": "values"})
+            note = f"No key name contains {query!r}; " + (
+                "these VALUES do (searched values instead)."
+                if found["total"]
+                else "no value contains it either."
+            )
+            return {**found, "note": note}
+        return result
 
     def _search_roots(self, raw_prefix: str) -> list[tuple[list[str], Any]]:
         """(parts, value) to search under: the prefix itself, each element
