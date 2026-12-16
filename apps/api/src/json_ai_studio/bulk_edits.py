@@ -357,6 +357,90 @@ def _matches(where: dict[str, Any], anchor: tuple | None, value: Any) -> bool:
     return True
 
 
+# -- Syntax check --------------------------------------------------------------
+
+KNOWN_OPERATORS = (
+    "eq",
+    "ne",
+    "in",
+    "nin",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+    "contains",
+    "ncontains",
+    "exists",
+)
+
+
+def _op_key(raw: Any) -> str:
+    key = _clean_key(raw).lower()
+    return _OPERATOR_ALIASES.get(key, key)
+
+
+def _cond_errors(cond: Any) -> list[str]:
+    if not isinstance(cond, dict):
+        return []
+    errors: list[str] = []
+    for raw, value in cond.items():
+        op = _op_key(raw)
+        if op == "not":
+            errors += _cond_errors(value)
+        elif op in ("and", "or"):
+            if not isinstance(value, list):
+                errors.append(f"{op!r} needs a list of conditions")
+            else:
+                for c in value:
+                    errors += _cond_errors(c)
+        elif op not in KNOWN_OPERATORS:
+            errors.append(f"unknown operator {_clean_key(raw)!r}")
+    return errors
+
+
+def _where_errors(where: Any) -> list[str]:
+    if not isinstance(where, dict):
+        return ["'where' must be an object"]
+    errors: list[str] = []
+    for field, cond in where.items():
+        low = _op_key(field)
+        if low == "not" and _clean_key(field).lower() in _COMBINATORS:
+            if isinstance(cond, dict):
+                errors += _where_errors(cond)
+            else:
+                errors.append("'not' needs a where object")
+        elif low in ("and", "or") and _clean_key(field).lower() in _COMBINATORS:
+            if isinstance(cond, list) and all(isinstance(c, dict) for c in cond):
+                for c in cond:
+                    errors += _where_errors(c)
+            else:
+                errors.append(f"{low!r} needs a list of where objects")
+        else:
+            errors += _cond_errors(cond)
+    return errors
+
+
+def syntax_errors(ops: list[dict[str, Any]]) -> list[str]:
+    """Problems in the bulk ops themselves (not in what they match): an
+    unknown operator, a malformed where, a missing '*', an unsupported
+    operation. These are model slips worth one re-ask (prod 2026-12-14:
+    {"not": ...} before 'not' existed → "unknown operator", nothing done)."""
+    errors: list[str] = []
+    for op in ops:
+        path = op.get("path")
+        label = path if isinstance(path, str) else "?"
+        problems: list[str] = []
+        if not isinstance(path, str) or "*" not in path:
+            problems.append("path must be a JSON Pointer containing '*'")
+        operation = str(op.get("operation", "modify")).strip().lower()
+        if operation not in ("modify", "add", "delete", "set", "update", "remove"):
+            problems.append(f"unsupported operation {operation!r}")
+        if op.get("where") is not None:
+            problems += _where_errors(op.get("where"))
+        errors += [f"bulk op on {label!r}: {p}" for p in dict.fromkeys(problems)]
+    return errors
+
+
 # -- Expansion ---------------------------------------------------------------
 
 
