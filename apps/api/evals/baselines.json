@@ -39,5 +39,10 @@
     "ollama_local": {"min_pass_rate": null, "measured": "9/9 on 2026-11-27; old prompt+server 7/9 (translate_after_edit reproduced prod: whole prompt as find → not found)"},
     "nvidia_nim": {"min_pass_rate": null, "measured": "6/9 on 2026-11-27 (failures: a heading left in English, nothing failed to apply; whole prompt as replace_text find now applied); old prompt+server 5/9"},
     "google_ai_studio": {"min_pass_rate": null}
+  },
+  "prod_replay": {
+    "ollama_local": {"min_pass_rate": null, "measured": "8/18 on 2026-12-16 (bad_filter_reask 3/3, keep_only 3/3, safety_guard 2/3 + 6/6 rerun; delete_long_rules, reads_before_answering, find_then_delete 0/3: wrong rule indices, partial reads)"},
+    "nvidia_nim": {"min_pass_rate": null, "measured": "16/18 on 2026-12-16 (+4/6 single run): failures reads_before_answering (one gate missed) and find_then_delete (searched keys only, said NP-04 missing)"},
+    "google_ai_studio": {"min_pass_rate": null}
   }
 }

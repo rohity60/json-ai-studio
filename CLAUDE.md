@@ -19,7 +19,7 @@ cd apps/web && npm install && npm run dev
 ```
 
 API tests: `apps/api/tests/` (pytest + pytest-asyncio, FastAPI TestClient; LLM stubbed at `GatewayService.invoke`). Run: `cd apps/api && PYTHONPATH=. uv run pytest`. Workspace DB tests need the compose Postgres (`json_ai_studio_test` on :5433). No frontend tests, no linting, no CI.
-Live model/prompt evals: `apps/api/evals/` (real LLM calls, outside the default test run). Run `cd apps/api && uv run python evals/run_evals.py -d ollama_local -d nvidia_nim -r 3` after ANY prompt (`prompting.py`) or diff-repair (`diff_utils`) change; it gates on `evals/baselines.json` and writes `evals/reports/<ts>.md`. See `evals/README.md`.
+Live model/prompt evals: `apps/api/evals/` (real LLM calls, outside the default test run; suite `prod_replay` replays the 2026-12-13/14 prod conversations on safe stand-in docs). Run `cd apps/api && uv run python evals/run_evals.py -d ollama_local -d nvidia_nim -r 3` after ANY prompt (`prompting.py`) or diff-repair (`diff_utils`) change; it gates on `evals/baselines.json` and writes `evals/reports/<ts>.md`. See `evals/README.md`.
 Python files: always format with `black .` after editing (install via `uv add --dev black`).
 
 ## Structure
